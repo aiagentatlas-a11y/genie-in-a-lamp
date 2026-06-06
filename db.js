@@ -50,7 +50,37 @@ db.exec(`
     ON wishes(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_wishes_status
     ON wishes(status);
+
+  -- Email verification: short-lived codes, hashed at rest (never store the
+  -- plaintext code). One purpose for now ('verify'); column kept for reuse.
+  CREATE TABLE IF NOT EXISTS email_codes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    email       TEXT    NOT NULL,
+    code_hash   TEXT    NOT NULL,
+    purpose     TEXT    NOT NULL DEFAULT 'verify',
+    expires_at  TEXT    NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    consumed_at TEXT,
+    created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_email_codes_lookup
+    ON email_codes(email, purpose, consumed_at);
+
+  -- Once an address proves it can receive a code, it lands here. This is the
+  -- "verified customer" gate the wish flow checks.
+  CREATE TABLE IF NOT EXISTS verified_emails (
+    email       TEXT PRIMARY KEY,
+    verified_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
 `);
+
+// Additive migration: confirmation_sent guards against double-sending the
+// wish confirmation once an email finally verifies. ALTER has no IF NOT EXISTS
+// for columns, so check pragma first.
+const wishCols = db.prepare("PRAGMA table_info(wishes)").all().map((c) => c.name);
+if (!wishCols.includes("confirmation_sent")) {
+  db.exec("ALTER TABLE wishes ADD COLUMN confirmation_sent INTEGER NOT NULL DEFAULT 0");
+}
 
 // ---------- prepared statements ----------
 
@@ -74,6 +104,32 @@ const stmts = {
   setStatus:       db.prepare(`UPDATE wishes SET status        = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`),
   getWishById:     db.prepare(`SELECT * FROM wishes WHERE id = ?`),
   listUserWishes:  db.prepare(`SELECT * FROM wishes WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`),
+
+  // --- email verification ---
+  invalidateCodes: db.prepare(`
+    UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP
+    WHERE email = ? AND purpose = ? AND consumed_at IS NULL
+  `),
+  insertCode: db.prepare(`
+    INSERT INTO email_codes (email, code_hash, purpose, expires_at)
+    VALUES (?, ?, ?, ?)
+  `),
+  activeCode: db.prepare(`
+    SELECT * FROM email_codes
+    WHERE email = ? AND purpose = ? AND consumed_at IS NULL
+    ORDER BY id DESC LIMIT 1
+  `),
+  bumpAttempts: db.prepare(`UPDATE email_codes SET attempts = attempts + 1 WHERE id = ?`),
+  consumeCode:  db.prepare(`UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?`),
+  markVerified: db.prepare(`
+    INSERT INTO verified_emails (email) VALUES (?)
+    ON CONFLICT(email) DO NOTHING
+  `),
+  isVerified:   db.prepare(`SELECT 1 FROM verified_emails WHERE email = ?`),
+  unconfirmedWishesForEmail: db.prepare(`
+    SELECT * FROM wishes WHERE email = ? AND confirmation_sent = 0
+  `),
+  markConfirmationSent: db.prepare(`UPDATE wishes SET confirmation_sent = 1 WHERE id = ?`),
 };
 
 function rowToWish(row) {
@@ -141,9 +197,35 @@ function listUserWishes(userId, limit = 50) {
   return stmts.listUserWishes.all(userId, limit).map(rowToWish);
 }
 
+// ---------- email verification ----------
+
+// Issue a fresh code: invalidate any outstanding codes for this email+purpose
+// (so only the newest works), then store the hash + expiry. Atomic.
+const issueCodeTxn = db.transaction((email, codeHash, purpose, expiresAt) => {
+  stmts.invalidateCodes.run(email, purpose);
+  stmts.insertCode.run(email, codeHash, purpose, expiresAt);
+});
+function issueEmailCode({ email, codeHash, purpose = "verify", expiresAt }) {
+  issueCodeTxn(email, codeHash, purpose, expiresAt);
+}
+function getActiveCode(email, purpose = "verify") {
+  return stmts.activeCode.get(email, purpose);
+}
+function bumpCodeAttempts(id) { stmts.bumpAttempts.run(id); }
+function consumeCode(id)      { stmts.consumeCode.run(id); }
+function markEmailVerified(email) { stmts.markVerified.run(email); }
+function isEmailVerified(email) { return !!stmts.isVerified.get(email); }
+function unconfirmedWishesForEmail(email) {
+  return stmts.unconfirmedWishesForEmail.all(email).map(rowToWish);
+}
+function markConfirmationSent(id) { stmts.markConfirmationSent.run(id); }
+
 module.exports = {
   db,
   createUser, getUserByEmail, getUserById,
   createWish, setWishMarket, setWishClarify, updateWishDescription,
   setWishStatus, getWish, listUserWishes,
+  issueEmailCode, getActiveCode, bumpCodeAttempts, consumeCode,
+  markEmailVerified, isEmailVerified,
+  unconfirmedWishesForEmail, markConfirmationSent,
 };

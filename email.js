@@ -104,10 +104,52 @@ function compose(wish) {
   return { subject, text, html };
 }
 
+// Verification-code email — sent before we trust an address. Short, no links
+// to click (codes only), and the code is the visual centerpiece.
+function composeVerification(code, { ttlMinutes = 10 } = {}) {
+  const subject = `${code} is your Genie verification code`;
+
+  const text = [
+    "Confirm your email for Genie in a Lamp.",
+    "",
+    `Your verification code is: ${code}`,
+    "",
+    `It expires in ${ttlMinutes} minutes. Enter it on the page where you made your wish.`,
+    "",
+    "Didn't request this? You can safely ignore this email — no one can act on your wish until the code is entered.",
+    "",
+    "— The Genie",
+  ].join("\n");
+
+  const html = `
+<!DOCTYPE html>
+<html><body style="margin:0;background:#090c1c;color:#f6f6fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div style="max-width:520px;margin:0 auto;padding:28px 24px;">
+    <div style="text-align:center;font-size:22px;font-weight:700;letter-spacing:0.5px;color:#f0c75e;margin-bottom:8px;">
+      🧞 Genie in a Lamp
+    </div>
+    <div style="text-align:center;font-size:13px;color:#9aa0c0;margin-bottom:24px;">
+      Confirm your email to unlock your wish.
+    </div>
+    <div style="background:#131732;border:1px solid rgba(212,175,55,0.25);border-radius:12px;padding:24px 20px;margin-bottom:16px;text-align:center;">
+      <div style="font-size:11px;letter-spacing:0.5px;text-transform:uppercase;color:#9aa0c0;margin-bottom:10px;">Your verification code</div>
+      <div style="font-size:34px;font-weight:700;letter-spacing:8px;color:#f0c75e;font-family:'SF Mono',Menlo,Consolas,monospace;">${esc(code)}</div>
+      <div style="font-size:12px;color:#9aa0c0;margin-top:12px;">Expires in ${esc(ttlMinutes)} minutes.</div>
+    </div>
+    <div style="text-align:center;font-size:12px;color:#9aa0c0;line-height:1.5;">
+      Didn't request this? Ignore it — nothing happens to your wish until the code is entered.<br>
+      — The Genie
+    </div>
+  </div>
+</body></html>`;
+
+  return { subject, text, html };
+}
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[c]));
 }
 
-module.exports = { compose };
+module.exports = { compose, composeVerification };

@@ -13,9 +13,43 @@ const cookieParser = require("cookie-parser");
 const multer = require("multer");
 const { scrub } = require("./market");
 const { getClarifyingQuestions, mergeAnswers } = require("./clarifier");
-const { compose: composeEmail } = require("./email");
+const { compose: composeEmail, composeVerification } = require("./email");
+const mailer = require("./mailer");
+const bcrypt = require("bcryptjs");
 const dbApi = require("./db");
 const authRouter = require("./auth");
+
+// --- email verification helpers ---
+const CODE_TTL_MIN = 10;        // code lifetime
+const CODE_MAX_ATTEMPTS = 5;    // wrong tries before a code is burned
+
+// Issue a 6-digit code for an email, store its hash, and send it. Returns
+// { ok } — never leaks the code back to the caller.
+async function sendVerificationCode(email) {
+  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+  const codeHash = await bcrypt.hash(code, 10);
+  const expiresAt = new Date(Date.now() + CODE_TTL_MIN * 60_000).toISOString();
+  dbApi.issueEmailCode({ email, codeHash, expiresAt });
+  const msg = composeVerification(code, { ttlMinutes: CODE_TTL_MIN });
+  const r = await mailer.send({ to: email, subject: msg.subject, html: msg.html, text: msg.text });
+  return { ok: r.ok, mode: r.mode };
+}
+
+// Send the wish confirmation for every not-yet-confirmed wish on an address,
+// marking each sent. Called once an email verifies.
+async function flushConfirmations(email) {
+  const pending = dbApi.unconfirmedWishesForEmail(email);
+  for (const wish of pending) {
+    try {
+      const msg = composeEmail(wish);
+      const r = await mailer.send({ to: email, subject: msg.subject, html: msg.html, text: msg.text });
+      if (r.ok) dbApi.markConfirmationSent(wish.id);
+    } catch (e) {
+      console.error(`confirmation send failed for wish #${wish.id}:`, e.message);
+    }
+  }
+  return pending.length;
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -263,7 +297,6 @@ app.post("/wish", upload.single("photo"), async (req, res) => {
   }
 
   // Compose the confirmation email so the UI can preview what's being sent.
-  // SMTP isn't wired yet — this is the preview deliverable for now.
   let email_preview = null;
   try {
     email_preview = composeEmail(wish);
@@ -271,7 +304,25 @@ app.post("/wish", upload.single("photo"), async (req, res) => {
     console.error("email compose crashed:", e);
   }
 
-  res.json({ ok: true, wish, market, clarify, email_preview });
+  // Verified-customer gate. If this email has already proven itself, send the
+  // confirmation now. If not, send a verification code instead and tell the
+  // client to collect it — the confirmation flushes once the code is entered.
+  let needsVerification = false;
+  try {
+    if (dbApi.isEmailVerified(email)) {
+      const msg = composeEmail(wish);
+      const r = await mailer.send({ to: email, subject: msg.subject, html: msg.html, text: msg.text });
+      if (r.ok) dbApi.markConfirmationSent(wish.id);
+    } else {
+      needsVerification = true;
+      await sendVerificationCode(email);
+      console.log(`  wish #${wish.id}: email unverified → verification code sent to ${email}`);
+    }
+  } catch (e) {
+    console.error("verification/confirmation send crashed:", e);
+  }
+
+  res.json({ ok: true, wish, market, clarify, email_preview, needsVerification });
 });
 
 // POST /wish/:id/refine — second pass: take the customer's clarifying
@@ -330,6 +381,60 @@ app.post("/wish/:id/refine", express.json({ limit: "1mb" }), async (req, res) =>
   try { email_preview = composeEmail(wish); } catch {}
 
   res.json({ ok: true, wish, market, clarify, email_preview });
+});
+
+// POST /verify/request { email } — (re)send a verification code. Used by the
+// "resend code" button and as a standalone verify-my-email entry point.
+app.post("/verify/request", express.json(), async (req, res) => {
+  const email = (req.body?.email || "").toString().trim().toLowerCase();
+  if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
+    return res.status(400).json({ ok: false, error: "A valid email is required." });
+  }
+  if (dbApi.isEmailVerified(email)) {
+    return res.json({ ok: true, alreadyVerified: true });
+  }
+  const r = await sendVerificationCode(email);
+  // Don't surface send failures in a way that reveals address state; just report.
+  return res.json({ ok: true, sent: r.ok });
+});
+
+// POST /verify/confirm { email, code } — check the code. On success the email
+// becomes a verified customer and any held wish confirmations go out.
+app.post("/verify/confirm", express.json(), async (req, res) => {
+  const email = (req.body?.email || "").toString().trim().toLowerCase();
+  const code = (req.body?.code || "").toString().trim();
+  if (!email || !code) {
+    return res.status(400).json({ ok: false, error: "Email and code are required." });
+  }
+  if (dbApi.isEmailVerified(email)) {
+    return res.json({ ok: true, verified: true, alreadyVerified: true });
+  }
+
+  const row = dbApi.getActiveCode(email);
+  if (!row) {
+    return res.status(400).json({ ok: false, error: "No active code — request a new one." });
+  }
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    dbApi.consumeCode(row.id);
+    return res.status(400).json({ ok: false, error: "Code expired — request a new one." });
+  }
+  if (row.attempts >= CODE_MAX_ATTEMPTS) {
+    dbApi.consumeCode(row.id);
+    return res.status(429).json({ ok: false, error: "Too many attempts — request a new code." });
+  }
+
+  const match = await bcrypt.compare(code, row.code_hash);
+  if (!match) {
+    dbApi.bumpCodeAttempts(row.id);
+    const left = Math.max(0, CODE_MAX_ATTEMPTS - (row.attempts + 1));
+    return res.status(400).json({ ok: false, error: `Incorrect code. ${left} attempt${left === 1 ? "" : "s"} left.` });
+  }
+
+  dbApi.consumeCode(row.id);
+  dbApi.markEmailVerified(email);
+  const flushed = await flushConfirmations(email);
+  console.log(`  email verified: ${email} (sent ${flushed} held confirmation${flushed === 1 ? "" : "s"})`);
+  return res.json({ ok: true, verified: true, confirmationsSent: flushed });
 });
 
 // Multer / validation errors → JSON, not the default Express HTML page
