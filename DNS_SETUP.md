@@ -19,12 +19,17 @@ below are the shape, not the literal string.**
 |------|------|-------|
 | TXT | `@` | `zoho-verification=<from Zoho dashboard>` |
 
-### Mail delivery (MX) — these are standard Zoho values
-| Type | Host | Priority | Value |
+### Mail delivery (MX)
+**The hostname TLD depends on your account's data center** — `.com` (US/global),
+`.in` (India), `.eu` (Europe), etc. Do NOT guess. Copy the exact three hosts
+from **Admin Console → Domains → Email Configuration → MX**. Priorities and
+Host are the same regardless of DC. Delete any old/other-provider MX first.
+
+| Type | Host | Priority | Value (US DC shown — confirm yours) |
 |------|------|----------|-------|
-| MX | `@` | 10 | `mx.zoho.com` |
-| MX | `@` | 20 | `mx2.zoho.com` |
-| MX | `@` | 50 | `mx3.zoho.com` |
+| MX | `@` | 10 | `mx.zoho.com`  *(or `mx.zoho.in` etc.)* |
+| MX | `@` | 20 | `mx2.zoho.com` *(or `mx2.zoho.in`)* |
+| MX | `@` | 50 | `mx3.zoho.com` *(or `mx3.zoho.in`)* |
 
 ### Zoho DKIM (sign outbound mail from the inboxes)
 | Type | Host | Value |
@@ -65,9 +70,10 @@ inbox-originated mail:
 
 | Type | Host | Value |
 |------|------|-------|
-| TXT | `@` | `v=spf1 include:zoho.com ~all` |
+| TXT | `@` | `v=spf1 include:zoho.com ~all`  *(use `zoho.in` if your account is on the India DC — must match your MX TLD)* |
 
 > Never publish two `v=spf1` records on the same host — merge includes into one.
+> The Zoho SPF include must match your data center (same TLD as your MX hosts).
 
 ---
 
