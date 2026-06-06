@@ -1,0 +1,359 @@
+// Genie in a Lamp — minimal Express skeleton.
+// Serves the landing page and accepts wish submissions.
+// Storage is in-memory + uploads on disk; swap for Postgres + S3 per the README roadmap.
+
+require("dotenv").config();
+
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const express = require("express");
+const session = require("express-session");
+const cookieParser = require("cookie-parser");
+const multer = require("multer");
+const { scrub } = require("./market");
+const { getClarifyingQuestions, mergeAnswers } = require("./clarifier");
+const { compose: composeEmail } = require("./email");
+const dbApi = require("./db");
+const authRouter = require("./auth");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const UPLOADS_DIR = path.join(__dirname, "uploads");
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Sessions — keep a stable secret across restarts, write one to .env if absent.
+const SESSION_SECRET =
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+
+app.use(cookieParser());
+app.use(session({
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    maxAge: 1000 * 60 * 60 * 24 * 14, // 14 days
+    secure: false, // serve via plain http on tailnet for now
+  },
+}));
+
+// One-line access log on every request so we can see browser activity.
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on("finish", () => {
+    const ms = Date.now() - start;
+    console.log(`${new Date().toISOString().slice(11,19)} ${req.method} ${req.url} ${res.statusCode} ${ms}ms`);
+  });
+  next();
+});
+
+// TEMP debug: log what we received for /auth/login so we can see why Ryan's
+// browser keeps getting rejected when the same creds work via curl.
+app.use("/auth/login", (req, res, next) => {
+  const orig = res.json.bind(res);
+  res.json = (body) => {
+    let bodyEmail = "(no body parse)";
+    let bodyPwLen = "?";
+    try {
+      const b = req.body || {};
+      bodyEmail = JSON.stringify(b.email || "");
+      bodyPwLen = String((b.password || "").length);
+    } catch {}
+    console.log(`  ↳ login email=${bodyEmail} pw_len=${bodyPwLen} resp_ok=${body?.ok} err=${body?.error || ""}`);
+    return orig(body);
+  };
+  next();
+});
+
+app.use(express.json({ limit: "10mb" })); // sketch dataURL can be large
+app.use(express.urlencoded({ extended: true }));
+// no-store on HTML so iterating the landing page never gets stuck behind a
+// cached client. Other static assets (CSS, images) revalidate normally.
+app.use(express.static(path.join(__dirname, "public"), {
+  setHeaders(res, filePath) {
+    if (filePath.endsWith(".html")) res.setHeader("Cache-Control", "no-store");
+  },
+}));
+app.use("/uploads", express.static(UPLOADS_DIR));
+
+app.use("/auth", authRouter);
+
+// Plain-HTML, no-JavaScript fallback login. Bypasses the modal entirely.
+// GET /signin renders a form. POST /signin authenticates and redirects.
+app.get("/signin", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.send(`<!doctype html>
+<html><head><meta charset="utf-8"><title>Sign in</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:radial-gradient(circle at 50% -10%, #141a3a, #090c1c 55%); color:#f6f6fb;
+         font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif; padding:24px; }
+  .card { width: min(96vw, 360px); padding: 28px 24px; border: 1px solid rgba(212,175,55,0.35);
+          border-radius: 16px; background: #131732; text-align: center; }
+  h1 { margin: 0 0 6px; font-size: 22px; color:#f0c75e; }
+  .sub { font-size: 13px; color: #9aa0c0; margin-bottom: 18px; }
+  label { display:block; text-align:left; font-size:12px; color:#9aa0c0; margin: 10px 0 4px; }
+  input { width:100%; padding:12px 14px; font-size:15px; border-radius:10px;
+          border:1px solid rgba(212,175,55,0.3); background:#0f1228; color:#f6f6fb; }
+  button { width:100%; margin-top:18px; padding:13px; border:none; border-radius:10px;
+           background:linear-gradient(90deg,#d4af37,#f0c75e); color:#1a1500; font-size:14px; font-weight:700; cursor:pointer; }
+  .err { margin-top: 12px; color:#ff8585; font-size: 12px; }
+  a { color:#f0c75e; }
+</style></head>
+<body>
+  <form class="card" method="post" action="/signin">
+    <h1>🧞 Sign in</h1>
+    <div class="sub">No-JS fallback. Plain form, server-side auth.</div>
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" autocomplete="email" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+    ${req.query.err ? `<div class="err">${String(req.query.err).replace(/[<>&"]/g, "")}</div>` : ""}
+    <div class="sub" style="margin-top:14px"><a href="/">&larr; back to genie</a></div>
+  </form>
+</body></html>`);
+});
+
+app.post("/signin", express.urlencoded({ extended: false }), async (req, res) => {
+  const bcrypt = require("bcryptjs");
+  const email = (req.body.email || "").trim().toLowerCase();
+  const password = (req.body.password || "").toString();
+  const row = dbApi.getUserByEmail(email);
+  if (!row || !(await bcrypt.compare(password, row.password_hash))) {
+    return res.redirect("/signin?err=Email+or+password+didn%27t+match");
+  }
+  req.session.userId = row.id;
+  // Force session save before redirect so the cookie is definitely set
+  req.session.save(() => res.redirect("/"));
+});
+
+// Multer: accept a single optional `photo` file, store in uploads/.
+// Filename gets stamped post-validation so we don't leak wish IDs on the
+// disk before we know the wish is valid.
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 }, // 8 MB photo cap
+  fileFilter: (_req, file, cb) => {
+    if (/^image\/(jpeg|png|webp|gif)$/i.test(file.mimetype)) cb(null, true);
+    else cb(new Error("Only JPG, PNG, WEBP, or GIF images are allowed."));
+  },
+});
+
+// Decode the small leading prefix of a sketch dataURL → ext + buffer.
+function decodeSketchDataUrl(dataUrl) {
+  const m = /^data:image\/(png|jpeg|webp);base64,(.+)$/i.exec(dataUrl || "");
+  if (!m) return null;
+  return { ext: m[1].toLowerCase().replace("jpeg", "jpg"), buffer: Buffer.from(m[2], "base64") };
+}
+
+// POST /wish — accept a wish: { title, description, maxPrice, photo (file) OR sketch (dataURL) }
+app.post("/wish", upload.single("photo"), async (req, res) => {
+  const title = (req.body.title || "").toString().trim();
+  const description = (req.body.description || "").toString().trim();
+  const maxPrice = parseFloat(req.body.maxPrice);
+  const sketchDataUrl = (req.body.sketch || "").toString();
+  const email = (req.body.email || "").toString().trim();
+  const phone = (req.body.phone || "").toString().trim();
+  const textUpdatesOptIn =
+    String(req.body.textUpdates || "").toLowerCase() === "true" ||
+    req.body.textUpdates === "on" ||
+    req.body.textUpdates === "1";
+
+  if (!title) {
+    return res.status(400).json({ ok: false, error: "Give your wish a title." });
+  }
+  if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
+    return res.status(400).json({ ok: false, error: "A valid email is required so the genie can reach you." });
+  }
+  if (!Number.isFinite(maxPrice) || maxPrice <= 0) {
+    return res.status(400).json({ ok: false, error: "A valid max budget is required." });
+  }
+
+  // Build the wish via SQLite. Note: file is written AFTER row insert so we
+  // know the wish id for the filename. We accept a brief race where the wish
+  // row exists with an imagePath that hasn't been flushed yet — for a
+  // single-process server this is fine.
+  let wish = dbApi.createWish({
+    userId: req.session.userId || null,
+    title,
+    description: description || null,
+    maxPrice,
+    serviceFee: +(maxPrice * 0.1).toFixed(2),
+    imagePath: null,
+    imageKind: null,
+    email,
+    phone: phone || null,
+    textUpdatesOptIn: textUpdatesOptIn && !!phone,
+  });
+
+  let imagePath = null;
+  let imageKind = null;
+  if (req.file) {
+    const ext = (req.file.mimetype.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg");
+    const filename = `wish-${wish.id}-photo.${ext}`;
+    fs.writeFileSync(path.join(UPLOADS_DIR, filename), req.file.buffer);
+    imagePath = `/uploads/${filename}`;
+    imageKind = "photo";
+  } else if (sketchDataUrl) {
+    const decoded = decodeSketchDataUrl(sketchDataUrl);
+    if (decoded) {
+      const filename = `wish-${wish.id}-sketch.${decoded.ext}`;
+      fs.writeFileSync(path.join(UPLOADS_DIR, filename), decoded.buffer);
+      imagePath = `/uploads/${filename}`;
+      imageKind = "sketch";
+    }
+  }
+  if (imagePath) {
+    // Update the row with the actual paths now that we know them
+    dbApi.db.prepare(
+      "UPDATE wishes SET image_path = ?, image_kind = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+    ).run(imagePath, imageKind, wish.id);
+    wish.imagePath = imagePath;
+    wish.imageKind = imageKind;
+  }
+
+  console.log(
+    `New wish #${wish.id}: "${wish.title}" @ $${wish.maxPrice}` +
+      (imageKind ? ` [${imageKind}]` : "") +
+      (description ? ` — ${description.slice(0, 60)}${description.length > 60 ? "…" : ""}` : "")
+  );
+
+  // Synchronous market scrub — give the customer a realistic expectation
+  // right now. Capped at ~6s so a slow upstream doesn't stall the form.
+  let market = { ok: false, error: "skipped" };
+  try {
+    market = await scrub({
+      title,
+      description,
+      maxPrice,
+      apiKey: process.env.BRAVE_API_KEY,
+    });
+    wish.market = market;
+    dbApi.setWishMarket(wish.id, market);
+    console.log(
+      `  market scrub: ${market.ok ? `${market.results.length} hits, verdict=${market.verdict?.tone}` : `failed (${market.error})`}`
+    );
+  } catch (e) {
+    console.error("market scrub crashed:", e);
+  }
+
+  // When the scrub came up empty (or with very few hits) ask the LLM for
+  // tailored follow-ups so the customer can give us better signal and we
+  // retry the hunt. Fires only when needed — saves an LLM call otherwise.
+  let clarify = null;
+  if (market.ok && (market.results || []).length < 3) {
+    try {
+      const c = await getClarifyingQuestions({
+        title,
+        description,
+        baseUrl: process.env.LITELLM_BASE_URL,
+        apiKey: process.env.LITELLM_API_KEY,
+      });
+      clarify = c;
+      wish.clarify = c;
+      dbApi.setWishClarify(wish.id, c);
+      console.log(`  clarifier: ${c.questions.length} questions (source=${c.source})`);
+    } catch (e) {
+      console.error("clarifier crashed:", e);
+    }
+  }
+
+  // Compose the confirmation email so the UI can preview what's being sent.
+  // SMTP isn't wired yet — this is the preview deliverable for now.
+  let email_preview = null;
+  try {
+    email_preview = composeEmail(wish);
+  } catch (e) {
+    console.error("email compose crashed:", e);
+  }
+
+  res.json({ ok: true, wish, market, clarify, email_preview });
+});
+
+// POST /wish/:id/refine — second pass: take the customer's clarifying
+// answers, fold them into the wish description, re-run the market scrub.
+app.post("/wish/:id/refine", express.json({ limit: "1mb" }), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const wish = dbApi.getWish(id);
+  if (!wish) return res.status(404).json({ ok: false, error: "wish not found" });
+
+  const answers = req.body?.answers || {};
+  if (typeof answers !== "object" || Array.isArray(answers)) {
+    return res.status(400).json({ ok: false, error: "answers must be an object" });
+  }
+  const refinedDescription = mergeAnswers(wish.description, answers);
+  if (refinedDescription === wish.description) {
+    return res.status(400).json({ ok: false, error: "no new context to refine on" });
+  }
+  dbApi.updateWishDescription(wish.id, refinedDescription);
+  wish.description = refinedDescription;
+
+  let market = { ok: false, error: "skipped" };
+  try {
+    market = await scrub({
+      title: wish.title,
+      description: wish.description,
+      maxPrice: wish.maxPrice,
+      apiKey: process.env.BRAVE_API_KEY,
+    });
+    wish.market = market;
+    dbApi.setWishMarket(wish.id, market);
+    console.log(
+      `refine wish #${wish.id}: ${market.ok ? `${market.results.length} hits, verdict=${market.verdict?.tone}` : `failed (${market.error})`}`
+    );
+  } catch (e) {
+    console.error("refine scrub crashed:", e);
+  }
+
+  // If STILL too thin, offer one more round of questions
+  let clarify = null;
+  if (market.ok && (market.results || []).length < 3) {
+    try {
+      clarify = await getClarifyingQuestions({
+        title: wish.title,
+        description: wish.description,
+        baseUrl: process.env.LITELLM_BASE_URL,
+        apiKey: process.env.LITELLM_API_KEY,
+      });
+      wish.clarify = clarify;
+      dbApi.setWishClarify(wish.id, clarify);
+    } catch (e) {
+      console.error("clarifier crashed:", e);
+    }
+  }
+
+  let email_preview = null;
+  try { email_preview = composeEmail(wish); } catch {}
+
+  res.json({ ok: true, wish, market, clarify, email_preview });
+});
+
+// Multer / validation errors → JSON, not the default Express HTML page
+app.use((err, _req, res, _next) => {
+  if (err) return res.status(400).json({ ok: false, error: err.message || String(err) });
+});
+
+// GET /wishes — list submitted wishes (dev/debug; only when logged in OR no
+// session, for now). Returns the caller's wishes if signed in, otherwise the
+// last N wishes (dev convenience).
+app.get("/wishes", (req, res) => {
+  if (req.session.userId) {
+    const wishes = dbApi.listUserWishes(req.session.userId, 100);
+    res.json({ ok: true, count: wishes.length, wishes });
+  } else {
+    const wishes = dbApi.db.prepare(
+      "SELECT * FROM wishes ORDER BY id DESC LIMIT 20"
+    ).all().map((r) => ({ id: r.id, title: r.title, maxPrice: r.max_price, status: r.status, createdAt: r.created_at }));
+    res.json({ ok: true, count: wishes.length, wishes });
+  }
+});
+
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+app.listen(PORT, () => {
+  console.log(`🧞 Genie in a Lamp listening on http://localhost:${PORT}`);
+});

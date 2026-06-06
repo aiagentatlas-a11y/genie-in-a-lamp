@@ -1,0 +1,10 @@
+node_modules/
+.env
+*.log
+.DS_Store
+
+# Runtime data — never commit (contains user accounts / bcrypt hashes)
+data/
+# Customer-uploaded wish photos
+uploads/*
+!uploads/.gitkeep

@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Genie in a Lamp</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!--
+    Account UI is hidden by default (parked 2026-06-02 — needs a token-based
+    rebuild rather than cookie-sessions; the page-state-soup made the modal
+    flow unreliable across cache + cookie edge cases). The buttons + modal
+    elements stay in the DOM so /signin (plain HTML) + /auth/* keep working,
+    but the landing-page UX is now anonymous-first.
+  -->
+  <header class="topbar">
+    <span class="topbar-brand">🧞 Genie</span>
+    <nav class="topbar-nav">
+      <span class="topbar-spacer"></span>
+      <a href="/signin" class="topbar-link" title="Sign in via the plain-HTML fallback">sign in</a>
+    </nav>
+  </header>
+
+  <!-- Hidden legacy account UI — kept so JS that references these IDs
+       doesn't throw; visually invisible. -->
+  <div hidden>
+    <div id="js-marker" class="js-marker">js ✓</div>
+    <div id="auth-badge" class="auth-badge">Status: checking…</div>
+    <button id="nav-new"></button>
+    <button id="nav-mine"></button>
+    <span id="hello"></span>
+    <button id="btn-signin"></button>
+    <button id="btn-signup"></button>
+    <button id="btn-logout"></button>
+  </div>
+
+  <main class="wish-card">
+    <!-- Minimalist oil lamp, gold line-art -->
+    <svg class="lamp" viewBox="0 0 240 150" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Genie lamp">
+      <defs>
+        <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#f0c75e" />
+          <stop offset="1" stop-color="#d4af37" />
+        </linearGradient>
+      </defs>
+      <!-- ambient smoke wisp (always on) -->
+      <path class="wisp wisp-base" d="M70 60 C 60 44, 84 40, 74 24 C 70 16, 80 10, 88 12"
+            stroke="url(#gold)" stroke-width="3" stroke-linecap="round" opacity="0.7" />
+      <!-- extra wisps only visible while the genie is working -->
+      <path class="wisp wisp-a" d="M62 56 C 50 38, 70 30, 58 16 C 54 8, 64 4, 72 6"
+            stroke="url(#gold)" stroke-width="2.5" stroke-linecap="round" />
+      <path class="wisp wisp-b" d="M82 56 C 96 40, 78 30, 92 18 C 96 10, 88 4, 80 8"
+            stroke="url(#gold)" stroke-width="2.5" stroke-linecap="round" />
+      <path d="M52 96 C 52 78, 96 68, 128 70 C 150 71, 176 76, 196 86
+               C 206 91, 206 99, 196 103 C 168 114, 96 118, 64 110
+               C 54 107, 52 102, 52 96 Z"
+            fill="#131732" stroke="url(#gold)" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M52 92 C 38 88, 26 82, 18 70 C 30 74, 44 80, 56 84 Z"
+            fill="#131732" stroke="url(#gold)" stroke-width="3.5" stroke-linejoin="round" />
+      <path d="M104 70 C 108 60, 148 60, 152 70" stroke="url(#gold)" stroke-width="3.5" stroke-linecap="round" />
+      <circle cx="128" cy="56" r="6" fill="url(#gold)" />
+      <path d="M196 92 C 222 86, 224 110, 198 104" stroke="url(#gold)" stroke-width="3.5" stroke-linecap="round" />
+      <path d="M82 116 L 168 116" stroke="url(#gold)" stroke-width="3.5" stroke-linecap="round" opacity="0.8" />
+    </svg>
+    <div id="genie-status" class="genie-status" hidden></div>
+
+    <h1 id="page-h1">Genie in a Lamp</h1>
+    <p class="tagline" id="page-tagline">Ask for anything. We&rsquo;ll find it.</p>
+
+    <!-- Reveal banner — hidden until a wish is granted. Animates in. -->
+    <div id="granted" class="granted" hidden>
+      <div class="granted-text">Your wish has been granted.</div>
+    </div>
+
+    <form id="wish-form">
+      <!-- Image: drop a photo OR sketch it -->
+      <div id="image-stage">
+        <div id="drop-zone" class="drop-zone" tabindex="0">
+          <div class="drop-prompt">
+            <strong>Drop a photo</strong>
+            <span class="muted">or <button type="button" class="link" id="browse-btn">browse</button></span>
+            <span class="muted small">JPG, PNG, WEBP &middot; up to 8 MB</span>
+          </div>
+          <input id="photo" name="photo" type="file" accept="image/*" hidden />
+        </div>
+        <div class="image-actions">
+          <button type="button" class="link" id="sketch-btn">or sketch it yourself</button>
+        </div>
+
+        <div id="sketch-pane" class="sketch-pane" hidden>
+          <canvas id="sketch-canvas" width="400" height="280" aria-label="Sketch your wish"></canvas>
+          <div class="sketch-tools">
+            <label class="tool-label">Brush
+              <input id="brush-size" type="range" min="1" max="14" value="3" />
+            </label>
+            <button type="button" class="link" id="sketch-clear">clear</button>
+            <button type="button" class="link" id="sketch-cancel">cancel</button>
+          </div>
+        </div>
+
+        <div id="image-preview" class="image-preview" hidden>
+          <img id="image-preview-img" alt="Your wish, visualized" />
+          <button type="button" class="link" id="image-clear">remove image</button>
+        </div>
+      </div>
+
+      <label for="title">Title</label>
+      <input id="title" name="title" type="text" placeholder="What are you looking for?" required autocomplete="off" />
+
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="4"
+        placeholder="The details &mdash; brand, condition, color, era, anything that helps the genie find it."></textarea>
+
+      <label for="maxPrice">Max budget</label>
+      <input id="maxPrice" name="maxPrice" type="number" min="1" step="0.01" placeholder="$500" required />
+
+      <label for="email">Email <span class="muted small">(so the genie can reach you)</span></label>
+      <input id="email" name="email" type="email" placeholder="you@domain.com" required autocomplete="email" />
+
+      <label for="phone">Phone <span class="muted small">(optional, for text updates)</span></label>
+      <input id="phone" name="phone" type="tel" placeholder="(555) 123-4567" autocomplete="tel" />
+
+      <label class="checkbox-row">
+        <input id="textUpdates" name="textUpdates" type="checkbox" value="true" />
+        <span>Text me when the genie has an update</span>
+      </label>
+
+      <button type="submit">Make a Wish</button>
+    </form>
+    <div id="result"></div>
+    <div id="market" class="market" hidden></div>
+    <div id="email-preview" class="email-preview" hidden></div>
+    <button type="button" id="make-another" class="make-another" hidden>Make another wish</button>
+  </main>
+
+  <!-- My Wishes — alternate view, swaps with .wish-card -->
+  <section id="mine" class="mine-card" hidden>
+    <h1>Your wishes</h1>
+    <div id="mine-list" class="mine-list">
+      <div class="muted small">Loading…</div>
+    </div>
+  </section>
+
+  <!-- Auth modal -->
+  <div id="auth-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-tabs">
+        <button type="button" class="modal-tab is-active" data-tab="signin">Sign in</button>
+        <button type="button" class="modal-tab" data-tab="signup">Sign up</button>
+        <button type="button" class="modal-close" id="auth-close" aria-label="Close">×</button>
+      </div>
+
+      <form id="auth-signin" class="modal-form">
+        <label for="signin-email">Email</label>
+        <input id="signin-email" type="email" required autocomplete="email" />
+        <label for="signin-password">Password</label>
+        <input id="signin-password" type="password" required autocomplete="current-password" />
+        <button type="submit" class="modal-go">Sign in</button>
+      </form>
+
+      <form id="auth-signup" class="modal-form" hidden>
+        <label for="signup-name">Name <span class="muted small">(optional)</span></label>
+        <input id="signup-name" type="text" autocomplete="name" />
+        <label for="signup-email">Email</label>
+        <input id="signup-email" type="email" required autocomplete="email" />
+        <label for="signup-phone">Phone <span class="muted small">(optional)</span></label>
+        <input id="signup-phone" type="tel" autocomplete="tel" />
+        <label for="signup-password">Password <span class="muted small">(8+ chars)</span></label>
+        <input id="signup-password" type="password" required minlength="8" autocomplete="new-password" />
+        <button type="submit" class="modal-go">Create account</button>
+      </form>
+
+      <div id="auth-error" class="modal-error"></div>
+    </div>
+  </div>
+
+  <script>
+    // Make the marker visible if any JS at all runs. If the user reports
+    // "no js ✓ shown", we know scripts aren't executing for some reason.
+    try { document.getElementById("js-marker").hidden = false; } catch (e) {}
+
+    // Catch + visibly surface uncaught errors. Otherwise iOS Safari swallows
+    // them and we never know.
+    window.addEventListener("error", (e) => {
+      const m = document.getElementById("js-marker");
+      if (m) { m.textContent = "js ✗ " + (e.message || "error"); m.style.background = "#5a1a1a"; }
+      console.error("[genie] uncaught:", e.message, e.filename, e.lineno);
+    });
+
+    // =========================================================
+    // Auth + nav + my-wishes
+    // =========================================================
+    let currentUser = null;
+
+    const els = {
+      navNew:     document.getElementById("nav-new"),
+      navMine:    document.getElementById("nav-mine"),
+      hello:      document.getElementById("hello"),
+      btnSignin:  document.getElementById("btn-signin"),
+      btnSignup:  document.getElementById("btn-signup"),
+      btnLogout:  document.getElementById("btn-logout"),
+      modal:      document.getElementById("auth-modal"),
+      modalClose: document.getElementById("auth-close"),
+      tabsBtns:   document.querySelectorAll(".modal-tab"),
+      formSignin: document.getElementById("auth-signin"),
+      formSignup: document.getElementById("auth-signup"),
+      authError:  document.getElementById("auth-error"),
+      mine:       document.getElementById("mine"),
+      mineList:   document.getElementById("mine-list"),
+      wishCard:   document.querySelector(".wish-card"),
+    };
+
+    function updateAuthBadge() {
+      const b = document.getElementById("auth-badge");
+      if (!b) return;
+      if (currentUser) {
+        b.textContent = `Status: SIGNED IN as ${currentUser.email}`;
+        b.style.background = "rgba(40,160,80,0.25)";
+        b.style.color = "#b5e8c5";
+        b.style.borderColor = "rgba(102,200,130,0.5)";
+      } else {
+        b.textContent = "Status: anonymous (not signed in)";
+        b.style.background = "rgba(154,160,192,0.10)";
+        b.style.color = "#9aa0c0";
+        b.style.borderColor = "rgba(154,160,192,0.30)";
+      }
+    }
+
+    function updateAuthUi() {
+      const signedIn = !!currentUser;
+      // Defensive — if any element is missing (e.g. JS ran against stale HTML),
+      // don't let one null reference take down the whole UI update.
+      const safeSet = (el, key, val) => { try { if (el) el[key] = val; } catch {} };
+      safeSet(els.btnSignin, "hidden", signedIn);
+      safeSet(els.btnSignup, "hidden", signedIn);
+      safeSet(els.btnLogout, "hidden", !signedIn);
+      safeSet(els.hello, "hidden", !signedIn);
+      safeSet(els.navMine, "hidden", !signedIn);
+      if (signedIn && els.hello) {
+        try {
+          els.hello.textContent = `Hi ${currentUser.name || currentUser.email.split("@")[0]}`;
+        } catch {}
+      }
+    }
+
+    async function fetchMe() {
+      try {
+        const r = await fetch("/auth/me", { credentials: "include" });
+        const d = await r.json();
+        currentUser = d.user || null;
+      } catch { currentUser = null; }
+      updateAuthUi();
+      updateAuthBadge();
+    }
+
+    function openAuthModal(tab = "signin") {
+      els.authError.textContent = "";
+      els.tabsBtns.forEach((b) => b.classList.toggle("is-active", b.dataset.tab === tab));
+      els.formSignin.hidden = tab !== "signin";
+      els.formSignup.hidden = tab !== "signup";
+      els.modal.hidden = false;
+    }
+    function closeAuthModal() { els.modal.hidden = true; }
+
+    els.btnSignin.addEventListener("click", () => openAuthModal("signin"));
+    els.btnSignup.addEventListener("click", () => openAuthModal("signup"));
+    els.modalClose.addEventListener("click", closeAuthModal);
+    els.modal.addEventListener("click", (e) => { if (e.target === els.modal) closeAuthModal(); });
+    els.tabsBtns.forEach((b) => b.addEventListener("click", () => openAuthModal(b.dataset.tab)));
+
+    els.formSignin.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      els.authError.textContent = "";
+      // Defensive: trim and lowercase the email client-side. Autofill on iOS
+      // can append a trailing space or capitalize the first letter; the
+      // server normalizes too but no point sending it dirty.
+      const email = (document.getElementById("signin-email").value || "").trim().toLowerCase();
+      const password = document.getElementById("signin-password").value || "";
+      try {
+        const r = await fetch("/auth/login", {
+          method: "POST", credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        const d = await r.json();
+        if (!d.ok) {
+          els.authError.textContent =
+            (d.error || "Sign in failed.") + ` [HTTP ${r.status}]`;
+          return;
+        }
+        // Close the modal FIRST so the user sees feedback even if a later
+        // step throws on a stale DOM. Then update the rest.
+        currentUser = d.user;
+        // Loud, can't-miss visual: flash a full-screen green overlay for ~1s.
+        try {
+          const flash = document.createElement("div");
+          flash.textContent = "✓ Signed in";
+          flash.style.cssText = "position:fixed;inset:0;z-index:999;display:flex;align-items:center;justify-content:center;background:rgba(40,160,80,0.92);color:#fff;font-size:32px;font-weight:700;letter-spacing:0.4px;transition:opacity .4s ease";
+          document.body.appendChild(flash);
+          setTimeout(() => { flash.style.opacity = "0"; }, 900);
+          setTimeout(() => { flash.remove(); }, 1400);
+        } catch {}
+        try { closeAuthModal(); } catch {}
+        try { updateAuthUi(); } catch (e) { console.error("[genie] updateAuthUi:", e); }
+      try { updateAuthBadge(); } catch {}
+        try { prefillFormForUser(); } catch (e) { console.error("[genie] prefillForUser:", e); }
+        // Visible confirmation in case any UI step silently failed.
+        document.title = `🧞 Hi ${currentUser.name || currentUser.email.split("@")[0]}`;
+      } catch (err) {
+        els.authError.textContent = `Could not reach the server. ${err?.message || err}`;
+      }
+    });
+
+    els.formSignup.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      els.authError.textContent = "";
+      const emailVal = document.getElementById("signup-email").value;
+      try {
+        const r = await fetch("/auth/signup", {
+          method: "POST", credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: emailVal,
+            password: document.getElementById("signup-password").value,
+            name: document.getElementById("signup-name").value,
+            phone: document.getElementById("signup-phone").value,
+          }),
+        });
+        const d = await r.json();
+        if (!d.ok) {
+          // 409 = email already exists. Auto-switch to Sign in with the
+          // email pre-filled so the user doesn't have to retype.
+          if (r.status === 409) {
+            openAuthModal("signin");
+            document.getElementById("signin-email").value = emailVal;
+            document.getElementById("signin-password").value = "";
+            document.getElementById("signin-password").focus();
+            els.authError.textContent =
+              `${emailVal} is already registered. Sign in with your password, or use a different email.`;
+          } else {
+            els.authError.textContent = d.error || "Signup failed.";
+          }
+          return;
+        }
+        currentUser = d.user; updateAuthUi(); closeAuthModal();
+        prefillFormForUser();
+      } catch { els.authError.textContent = "Could not reach the server."; }
+    });
+
+    els.btnLogout.addEventListener("click", async () => {
+      await fetch("/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
+      currentUser = null;
+      updateAuthUi();
+      showView("new");
+    });
+
+    function prefillFormForUser() {
+      if (!currentUser) return;
+      const emailIn = document.getElementById("email");
+      const phoneIn = document.getElementById("phone");
+      if (emailIn && !emailIn.value) emailIn.value = currentUser.email;
+      if (phoneIn && !phoneIn.value && currentUser.phone) phoneIn.value = currentUser.phone;
+    }
+
+    // ----- view switcher -----
+    function showView(which) {
+      if (which === "mine") {
+        els.wishCard.hidden = true;
+        els.mine.hidden = false;
+        els.navNew.classList.remove("is-active");
+        els.navMine.classList.add("is-active");
+        loadMyWishes();
+      } else {
+        els.wishCard.hidden = false;
+        els.mine.hidden = true;
+        els.navNew.classList.add("is-active");
+        els.navMine.classList.remove("is-active");
+      }
+    }
+    els.navNew.addEventListener("click", () => showView("new"));
+    els.navMine.addEventListener("click", () => showView("mine"));
+
+    async function loadMyWishes() {
+      els.mineList.innerHTML = `<div class="muted small">Loading…</div>`;
+      try {
+        const r = await fetch("/auth/me/wishes", { credentials: "include" });
+        const d = await r.json();
+        if (!d.ok) { els.mineList.innerHTML = `<div class="err">${escMine(d.error)}</div>`; return; }
+        if (!d.wishes.length) {
+          els.mineList.innerHTML = `<div class="muted small">No wishes yet. Tap "New wish" to make one.</div>`;
+          return;
+        }
+        els.mineList.innerHTML = d.wishes.map(renderMineRow).join("");
+      } catch {
+        els.mineList.innerHTML = `<div class="err">Couldn’t load your wishes.</div>`;
+      }
+    }
+
+    function renderMineRow(w) {
+      const created = new Date(w.createdAt + "Z").toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+      const verdict = w.market?.verdict?.headline || "";
+      const range = (w.market?.results || []).flatMap((r) => r.prices || []);
+      const intel = range.length
+        ? `Range $${Math.min(...range).toLocaleString()}–$${Math.max(...range).toLocaleString()}`
+        : "No comps yet";
+      const statusClass = `status-${w.status}`;
+      return `
+        <article class="mine-row">
+          <header class="mine-row-head">
+            <div class="mine-row-title">#${w.id} · ${escMine(w.title)}</div>
+            <span class="mine-status ${statusClass}">${escMine(w.status)}</span>
+          </header>
+          ${w.description ? `<div class="mine-row-desc">${escMine(w.description)}</div>` : ""}
+          <div class="mine-row-meta">
+            <span>Budget $${w.maxPrice.toLocaleString()}</span>
+            <span>·</span>
+            <span>Fee $${w.serviceFee.toLocaleString()}</span>
+            <span>·</span>
+            <span>${escMine(intel)}</span>
+            <span class="muted small">${created}</span>
+          </div>
+          ${verdict ? `<div class="mine-row-verdict">${escMine(verdict)}</div>` : ""}
+        </article>`;
+    }
+    function escMine(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+        "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;",
+      }[c]));
+    }
+
+    // Boot — load current user state on page load
+    fetchMe().then(prefillFormForUser);
+
+    // =========================================================
+    // Original wish-form code below
+    // =========================================================
+    // ---------- elements ----------
+    const form = document.getElementById("wish-form");
+    const result = document.getElementById("result");
+    const dropZone = document.getElementById("drop-zone");
+    const browseBtn = document.getElementById("browse-btn");
+    const photoInput = document.getElementById("photo");
+    const sketchBtn = document.getElementById("sketch-btn");
+    const sketchPane = document.getElementById("sketch-pane");
+    const sketchCanvas = document.getElementById("sketch-canvas");
+    const sketchClear = document.getElementById("sketch-clear");
+    const sketchCancel = document.getElementById("sketch-cancel");
+    const brushSize = document.getElementById("brush-size");
+    const preview = document.getElementById("image-preview");
+    const previewImg = document.getElementById("image-preview-img");
+    const imageClear = document.getElementById("image-clear");
+
+    // ---------- state: either a photo File or a sketch dataURL ----------
+    let chosenFile = null;       // File from drop / browse
+    let chosenSketch = null;     // dataURL from sketch canvas
+
+    function resetImage() {
+      chosenFile = null;
+      chosenSketch = null;
+      photoInput.value = "";
+      preview.hidden = true;
+      previewImg.src = "";
+      dropZone.hidden = false;
+      sketchPane.hidden = true;
+    }
+
+    function showPreviewFromFile(file) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        previewImg.src = reader.result;
+        preview.hidden = false;
+        dropZone.hidden = true;
+        sketchPane.hidden = true;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function showPreviewFromDataUrl(dataUrl) {
+      previewImg.src = dataUrl;
+      preview.hidden = false;
+      dropZone.hidden = true;
+      sketchPane.hidden = true;
+    }
+
+    // ---------- drag-drop + browse ----------
+    function isImageFile(f) { return f && /^image\//.test(f.type); }
+
+    ["dragenter", "dragover"].forEach(evt =>
+      dropZone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropZone.classList.add("dragover");
+      })
+    );
+    ["dragleave", "drop"].forEach(evt =>
+      dropZone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropZone.classList.remove("dragover");
+      })
+    );
+    dropZone.addEventListener("drop", (e) => {
+      const file = e.dataTransfer?.files?.[0];
+      if (!isImageFile(file)) {
+        result.className = "err";
+        result.textContent = "That doesn't look like an image.";
+        return;
+      }
+      chosenFile = file;
+      chosenSketch = null;
+      showPreviewFromFile(file);
+    });
+    dropZone.addEventListener("click", (e) => {
+      // ignore the inner browse button (handled below)
+      if (e.target.closest("#browse-btn")) return;
+      photoInput.click();
+    });
+    dropZone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); photoInput.click(); }
+    });
+    browseBtn.addEventListener("click", (e) => { e.stopPropagation(); photoInput.click(); });
+    photoInput.addEventListener("change", () => {
+      const f = photoInput.files?.[0];
+      if (!isImageFile(f)) return;
+      chosenFile = f;
+      chosenSketch = null;
+      showPreviewFromFile(f);
+    });
+    imageClear.addEventListener("click", () => { resetImage(); });
+
+    // ---------- sketch canvas ----------
+    let drawing = false;
+    let lastX = 0, lastY = 0;
+    const ctx = sketchCanvas.getContext("2d");
+
+    function startSketch() {
+      dropZone.hidden = true;
+      preview.hidden = true;
+      sketchPane.hidden = false;
+      // White background so the saved PNG isn't transparent (downstream vision models prefer it).
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, sketchCanvas.width, sketchCanvas.height);
+      ctx.strokeStyle = "#1a1a1a";
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+    }
+    function pos(e) {
+      const r = sketchCanvas.getBoundingClientRect();
+      const t = e.touches ? e.touches[0] : e;
+      return [
+        (t.clientX - r.left) * (sketchCanvas.width / r.width),
+        (t.clientY - r.top) * (sketchCanvas.height / r.height),
+      ];
+    }
+    function down(e) { e.preventDefault(); drawing = true; [lastX, lastY] = pos(e); }
+    function move(e) {
+      if (!drawing) return;
+      e.preventDefault();
+      const [x, y] = pos(e);
+      ctx.lineWidth = +brushSize.value;
+      ctx.beginPath();
+      ctx.moveTo(lastX, lastY);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+      [lastX, lastY] = [x, y];
+    }
+    function up() {
+      if (!drawing) return;
+      drawing = false;
+      // Save current state to chosenSketch each time the user lifts the pen
+      chosenSketch = sketchCanvas.toDataURL("image/png");
+      chosenFile = null;
+    }
+    sketchCanvas.addEventListener("pointerdown", down);
+    sketchCanvas.addEventListener("pointermove", move);
+    sketchCanvas.addEventListener("pointerup", up);
+    sketchCanvas.addEventListener("pointerleave", up);
+    sketchCanvas.addEventListener("touchstart", down, { passive: false });
+    sketchCanvas.addEventListener("touchmove", move, { passive: false });
+    sketchCanvas.addEventListener("touchend", up);
+
+    sketchBtn.addEventListener("click", startSketch);
+    sketchClear.addEventListener("click", () => {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, sketchCanvas.width, sketchCanvas.height);
+      chosenSketch = null;
+    });
+    sketchCancel.addEventListener("click", () => {
+      resetImage();
+    });
+
+    // ---------- market verdict + comps ----------
+    const marketEl = document.getElementById("market");
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      }[c]));
+    }
+
+    let currentWishId = null;
+
+    function renderMarket(market, clarify) {
+      if (!market) { marketEl.hidden = true; marketEl.innerHTML = ""; return; }
+      if (!market.ok) {
+        marketEl.hidden = false;
+        marketEl.innerHTML = `
+          <div class="verdict verdict-unknown">
+            Couldn’t scrub the web just now — the genie will hunt manually.
+            <span class="muted small">(${esc(market.error || "no upstream")})</span>
+          </div>${renderClarify(clarify)}`;
+        wireClarify();
+        return;
+      }
+      const v = market.verdict || {};
+      const headline = v.headline || "Genie has nothing to compare against yet.";
+      const tone = v.tone || "unknown";
+      const results = market.results || [];
+
+      // Aggregate stats — what the customer pays for. NO source URLs, no
+      // direct comp links: that would let them skip the service entirely.
+      const allPrices = results.flatMap((r) => r.prices || []);
+      let intel = "";
+      if (allPrices.length) {
+        const lo = Math.min(...allPrices);
+        const hi = Math.max(...allPrices);
+        const stats = v;
+        intel = `
+          <div class="intel">
+            <div class="intel-head">Market intel</div>
+            <div class="intel-grid">
+              <div><div class="intel-label">Price range</div><div class="intel-val">$${lo.toLocaleString()} – $${hi.toLocaleString()}</div></div>
+              ${stats.median != null ? `<div><div class="intel-label">Typical</div><div class="intel-val">$${stats.median.toLocaleString()}</div></div>` : ""}
+              <div><div class="intel-label">Listings spotted</div><div class="intel-val">${results.length}</div></div>
+            </div>
+            <div class="intel-foot">The genie keeps the sources — you pay for the find.</div>
+          </div>`;
+      }
+
+      marketEl.hidden = false;
+      marketEl.innerHTML = `
+        <div class="verdict verdict-${esc(tone)}">${esc(headline)}</div>
+        ${intel}
+        ${renderClarify(clarify)}
+      `;
+      wireClarify();
+    }
+
+    function renderClarify(clarify) {
+      const qs = clarify?.questions || [];
+      if (!qs.length) return "";
+      const fields = qs.map((q, i) => `
+        <label class="clarify-label" for="clarify-${i}">${esc(q.label)}</label>
+        <input class="clarify-input" id="clarify-${i}"
+               data-label="${esc(q.label)}"
+               type="text" autocomplete="off"
+               placeholder="${esc(q.placeholder || "")}" />
+      `).join("");
+      return `
+        <div class="clarify">
+          <div class="clarify-head">Help the genie narrow it down</div>
+          <div class="clarify-body">${fields}</div>
+          <button type="button" id="clarify-go" class="clarify-go">Hunt again</button>
+          <div id="clarify-status" class="clarify-status"></div>
+        </div>`;
+    }
+
+    function wireClarify() {
+      const goBtn = document.getElementById("clarify-go");
+      if (!goBtn || !currentWishId) return;
+      goBtn.addEventListener("click", async () => {
+        const inputs = marketEl.querySelectorAll(".clarify-input");
+        const answers = {};
+        inputs.forEach((el) => {
+          const v = el.value.trim();
+          if (v) answers[el.dataset.label] = v;
+        });
+        if (!Object.keys(answers).length) {
+          document.getElementById("clarify-status").textContent =
+            "Add at least one answer for the genie to work with.";
+          return;
+        }
+        goBtn.disabled = true;
+        document.getElementById("clarify-status").textContent = "The genie is re-checking…";
+        setWorking("The genie is re-checking with the new clues…");
+        try {
+          const r = await fetch(`/wish/${currentWishId}/refine`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ answers }),
+          });
+          const data = await r.json();
+          clearWorking();
+          if (data.ok) {
+            renderMarket(data.market, data.clarify);
+          } else {
+            document.getElementById("clarify-status").textContent =
+              data.error || "The refine call failed.";
+          }
+        } catch (e) {
+          clearWorking();
+          document.getElementById("clarify-status").textContent =
+            "Couldn’t reach the genie — try again.";
+        } finally {
+          goBtn.disabled = false;
+        }
+      });
+    }
+
+    // ---------- email preview ----------
+    const emailEl = document.getElementById("email-preview");
+    function renderEmailPreview(preview, wish) {
+      if (!preview) { emailEl.hidden = true; emailEl.innerHTML = ""; return; }
+      emailEl.hidden = false;
+      const opened = false; // collapsed by default to keep the page tidy
+      emailEl.innerHTML = `
+        <div class="email-head">
+          <div class="email-tag">📧 Email preview</div>
+          <button type="button" class="link" id="email-toggle">show full body</button>
+        </div>
+        <div class="email-meta">
+          <div><span class="email-label">To</span> <span class="email-val">${esc(wish.email)}</span></div>
+          <div><span class="email-label">Subject</span> <span class="email-val">${esc(preview.subject)}</span></div>
+        </div>
+        <iframe id="email-frame" class="email-frame" hidden srcdoc="${esc(preview.html)}" sandbox=""></iframe>
+        <pre id="email-text" class="email-text">${esc(preview.text)}</pre>
+      `;
+      const toggleBtn = document.getElementById("email-toggle");
+      const frame = document.getElementById("email-frame");
+      const textBox = document.getElementById("email-text");
+      // Default: show the plain-text version (cheap, accurate). HTML render
+      // available behind the toggle.
+      toggleBtn.addEventListener("click", () => {
+        const showingHtml = !frame.hidden;
+        frame.hidden = showingHtml;
+        textBox.hidden = !showingHtml;
+        toggleBtn.textContent = showingHtml ? "show full body" : "show plain text";
+      });
+    }
+
+    // ---------- "genie working" status ----------
+    const genieStatus = document.getElementById("genie-status");
+    function setWorking(msg) {
+      document.body.classList.add("working");
+      if (msg) {
+        genieStatus.textContent = msg;
+        genieStatus.hidden = false;
+      }
+    }
+    function clearWorking() {
+      document.body.classList.remove("working");
+      genieStatus.hidden = true;
+      genieStatus.textContent = "";
+    }
+
+    // ---------- reveal sequence ----------
+    // Animates the form out, smoke up, "Your wish has been granted." in,
+    // then drops the result panels beneath. Triggered on first successful
+    // submit. "Make another" resets the view to form mode.
+    const grantedEl = document.getElementById("granted");
+    const makeAnother = document.getElementById("make-another");
+    const taglineEl = document.getElementById("page-tagline");
+
+    function enterGrantedMode() {
+      document.body.classList.add("granted-mode");
+      grantedEl.hidden = false;
+      makeAnother.hidden = false;
+      taglineEl.style.opacity = "0";
+      playRevealSound();
+    }
+
+    // ---------- reveal sound (synthesized, no asset files) ----------
+    // Inline Web Audio: a low filtered "whoosh" rises while a high chime
+    // sparkles on top. ~1.2 seconds. iOS Safari permits audio because
+    // this fires inside the submit-handler user-gesture chain.
+    let _audioCtx = null;
+    function getAudioCtx() {
+      try {
+        if (!_audioCtx) {
+          const Ctor = window.AudioContext || window.webkitAudioContext;
+          _audioCtx = Ctor ? new Ctor() : null;
+        }
+        if (_audioCtx && _audioCtx.state === "suspended") _audioCtx.resume();
+        return _audioCtx;
+      } catch { return null; }
+    }
+
+    function playRevealSound() {
+      const ctx = getAudioCtx();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+
+      // Shared low-pass to mellow the harmonics — soft "old world" timbre
+      // instead of a sharp digital ping.
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = "lowpass";
+      lpf.frequency.value = 2400;
+      lpf.Q.value = 0.5;
+
+      // Master gain envelope — total 3 seconds, slow fade out
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, t);
+      master.gain.exponentialRampToValueAtTime(0.55, t + 0.4);
+      master.gain.exponentialRampToValueAtTime(0.32, t + 1.8);
+      master.gain.exponentialRampToValueAtTime(0.0001, t + 3.0);
+      lpf.connect(master).connect(ctx.destination);
+
+      // 1) Drone — low triangle, the "breath of the lamp."
+      //    Gentle vibrato (LFO on detune) for organic feel.
+      const drone = ctx.createOscillator();
+      drone.type = "triangle";
+      drone.frequency.value = 110; // A2 — low warm anchor
+      const droneGain = ctx.createGain();
+      droneGain.gain.setValueAtTime(0.0001, t);
+      droneGain.gain.exponentialRampToValueAtTime(0.18, t + 0.6);
+      droneGain.gain.exponentialRampToValueAtTime(0.0001, t + 3.0);
+      const droneLfo = ctx.createOscillator();
+      droneLfo.frequency.value = 5;
+      const droneLfoGain = ctx.createGain();
+      droneLfoGain.gain.value = 6; // cents of vibrato
+      droneLfo.connect(droneLfoGain).connect(drone.detune);
+      drone.connect(droneGain).connect(lpf);
+      droneLfo.start(t); drone.start(t);
+      droneLfo.stop(t + 3.0); drone.stop(t + 3.0);
+
+      // 2) Cascading chime — Phrygian dominant intervals (the "Arabian
+      //    Nights" mode). Notes ascend over ~1.6s, each one fading in
+      //    and overlapping the last, so it shimmers rather than punches.
+      //    Frequencies (Hz) ≈ A4, Bb4, C#5, D5, F5, A5 — root + b2, 3, 4, b6, 8.
+      const cascade = [
+        { f: 440,  start: 0.15, peak: 0.16 },
+        { f: 466,  start: 0.45, peak: 0.14 },
+        { f: 554,  start: 0.75, peak: 0.13 },
+        { f: 622,  start: 1.05, peak: 0.12 },
+        { f: 740,  start: 1.35, peak: 0.10 },
+        { f: 880,  start: 1.65, peak: 0.09 },
+      ];
+      cascade.forEach(({ f, start, peak }) => {
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.value = f;
+        // Detune LFO — slight shimmer on every note
+        const lfo = ctx.createOscillator();
+        lfo.frequency.value = 6;
+        const lfoGain = ctx.createGain();
+        lfoGain.gain.value = 8;
+        lfo.connect(lfoGain).connect(osc.detune);
+        // Per-note envelope: gentle attack, long release
+        const g = ctx.createGain();
+        const ts = t + start;
+        g.gain.setValueAtTime(0.0001, ts);
+        g.gain.exponentialRampToValueAtTime(peak, ts + 0.18);
+        g.gain.exponentialRampToValueAtTime(peak * 0.4, ts + 0.8);
+        g.gain.exponentialRampToValueAtTime(0.0001, ts + 2.0);
+        osc.connect(g).connect(lpf);
+        lfo.start(ts); osc.start(ts);
+        lfo.stop(ts + 2.1); osc.stop(ts + 2.1);
+      });
+
+      // 3) Sub-bass "whoof" of breath leaving the lamp — very quiet,
+      //    softer than the original noise burst.
+      const breath = ctx.createBuffer(1, ctx.sampleRate * 1.5, ctx.sampleRate);
+      const breathData = breath.getChannelData(0);
+      for (let i = 0; i < breathData.length; i++) {
+        // Pink-ish noise (cheaper approximation): random × decay
+        breathData[i] = (Math.random() * 2 - 1) * (1 - i / breathData.length) * 0.5;
+      }
+      const breathSrc = ctx.createBufferSource();
+      breathSrc.buffer = breath;
+      const breathFilt = ctx.createBiquadFilter();
+      breathFilt.type = "lowpass";
+      breathFilt.frequency.setValueAtTime(280, t);
+      breathFilt.frequency.exponentialRampToValueAtTime(800, t + 1.2);
+      const breathGain = ctx.createGain();
+      breathGain.gain.setValueAtTime(0.0001, t);
+      breathGain.gain.exponentialRampToValueAtTime(0.08, t + 0.5);
+      breathGain.gain.exponentialRampToValueAtTime(0.0001, t + 1.5);
+      breathSrc.connect(breathFilt).connect(breathGain).connect(ctx.destination);
+      breathSrc.start(t);
+      breathSrc.stop(t + 1.5);
+    }
+    function exitGrantedMode() {
+      document.body.classList.remove("granted-mode");
+      grantedEl.hidden = true;
+      makeAnother.hidden = true;
+      taglineEl.style.opacity = "";
+      result.textContent = "";
+      result.className = "";
+      marketEl.hidden = true;
+      marketEl.innerHTML = "";
+      emailEl.hidden = true;
+      emailEl.innerHTML = "";
+      currentWishId = null;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+    makeAnother.addEventListener("click", exitGrantedMode);
+
+    // ---------- submit ----------
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = form.querySelector("button[type='submit']");
+      btn.disabled = true;
+      result.textContent = "";
+      result.className = "";
+      marketEl.hidden = true;
+      marketEl.innerHTML = "";
+      setWorking("The genie is scrubbing the market…");
+
+      // If the sketch pane is open and there's pen-on-paper, capture current state
+      if (!sketchPane.hidden && !chosenSketch && drawing === false) {
+        chosenSketch = sketchCanvas.toDataURL("image/png");
+      }
+
+      const fd = new FormData();
+      fd.append("title", document.getElementById("title").value);
+      fd.append("description", document.getElementById("description").value);
+      fd.append("maxPrice", document.getElementById("maxPrice").value);
+      fd.append("email", document.getElementById("email").value);
+      fd.append("phone", document.getElementById("phone").value);
+      fd.append("textUpdates", document.getElementById("textUpdates").checked ? "true" : "false");
+      if (chosenFile) fd.append("photo", chosenFile);
+      else if (chosenSketch) fd.append("sketch", chosenSketch);
+
+      try {
+        const res = await fetch("/wish", { method: "POST", body: fd });
+        const data = await res.json();
+        clearWorking();
+        if (data.ok) {
+          // 1) Trigger the reveal: form collapses, smoke wisps thicken,
+          //    "Your wish has been granted." fades up out of thin air.
+          enterGrantedMode();
+          currentWishId = data.wish.id;
+          // 2) Wait one beat so the customer feels the moment, then drop
+          //    the substance (verdict, intel, email preview) beneath.
+          setTimeout(() => {
+            const imgNote = data.wish.imageKind
+              ? ` (${data.wish.imageKind} attached)`
+              : "";
+            result.className = "ok";
+            result.textContent =
+              `Wish #${data.wish.id}${imgNote} · service fee $${data.wish.serviceFee}`;
+            renderMarket(data.market, data.clarify);
+            renderEmailPreview(data.email_preview, data.wish);
+          }, 350);
+          form.reset();
+          resetImage();
+        } else {
+          result.className = "err";
+          result.textContent = data.error || "Something went wrong.";
+          currentWishId = null;
+          renderMarket(null);
+          document.getElementById("email-preview").hidden = true;
+        }
+      } catch (err) {
+        clearWorking();
+        result.className = "err";
+        result.textContent = "Could not reach the genie — is the server running?";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

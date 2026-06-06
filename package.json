@@ -1,0 +1,23 @@
+{
+  "name": "genie-in-a-lamp",
+  "version": "0.1.0",
+  "description": "Wish-based shopping platform — name what you want and your max price, the genie hunts for it.",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^12.10.0",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^17.4.2",
+    "express": "^4.19.2",
+    "express-session": "^1.19.0",
+    "multer": "^2.1.1",
+    "playwright-core": "^1.60.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
