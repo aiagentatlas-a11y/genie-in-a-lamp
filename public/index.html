@@ -3,8 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Genie in a Lamp</title>
-  <link rel="stylesheet" href="styles.css" />
+  <title>Genie in a Lamp — wish for it, we'll find it</title>
+  <meta name="description" content="Name what you want and the most you'll pay. The genie hunts public listings and private channels, then brings you a real offer. 10% on a successful find — no find, no fee." />
+  <meta name="theme-color" content="#090c1c" />
+
+  <!-- Social / link-share cards -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Genie in a Lamp" />
+  <meta property="og:title" content="Genie in a Lamp — wish for it, we'll find it" />
+  <meta property="og:description" content="Name what you want and the most you'll pay. The genie hunts it down. No find, no fee." />
+  <meta property="og:url" content="https://trythegenie.com/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Genie in a Lamp" />
+  <meta name="twitter:description" content="Wish for it, we'll find it. No find, no fee." />
+
+  <!-- Inline SVG favicon — no asset file needed -->
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A7%9E%3C/text%3E%3C/svg%3E" />
+
+  <link rel="stylesheet" href="styles.css?v=2" />
 </head>
 <body>
   <!--
@@ -18,7 +34,12 @@
     <span class="topbar-brand">🧞 Genie</span>
     <nav class="topbar-nav">
       <span class="topbar-spacer"></span>
-      <a href="/signin" class="topbar-link" title="Sign in via the plain-HTML fallback">sign in</a>
+      <button type="button" id="topbar-signin" class="topbar-link">sign in</button>
+      <span id="topbar-account" class="topbar-account" hidden>
+        <span id="topbar-hello" class="topbar-hello"></span>
+        <button type="button" id="topbar-mine" class="topbar-link">my wishes</button>
+        <button type="button" id="topbar-logout" class="topbar-link">sign out</button>
+      </span>
     </nav>
   </header>
 
@@ -129,6 +150,7 @@
       <button type="submit">Make a Wish</button>
     </form>
     <div id="result"></div>
+    <div id="verify-panel" class="verify-panel" hidden></div>
     <div id="market" class="market" hidden></div>
     <div id="email-preview" class="email-preview" hidden></div>
     <button type="button" id="make-another" class="make-another" hidden>Make another wish</button>
@@ -174,6 +196,16 @@
       <div id="auth-error" class="modal-error"></div>
     </div>
   </div>
+
+  <footer class="site-footer">
+    <div class="footer-trust">No find, no fee · 10% only on a successful find</div>
+    <div class="footer-links">
+      <a href="mailto:support@trythegenie.com">support@trythegenie.com</a>
+      <span class="footer-dot">·</span>
+      <a href="/signin">Sign in</a>
+    </div>
+    <div class="footer-fine">© 2026 Genie in a Lamp · trythegenie.com</div>
+  </footer>
 
   <script>
     // Make the marker visible if any JS at all runs. If the user reports
@@ -242,7 +274,35 @@
           els.hello.textContent = `Hi ${currentUser.name || currentUser.email.split("@")[0]}`;
         } catch {}
       }
+      updateTopbar();
     }
+
+    // The visible auth state lives in the topbar (the legacy account UI is
+    // parked in a hidden div). Reflect login here so users get real feedback.
+    function updateTopbar() {
+      const signin = document.getElementById("topbar-signin");
+      const account = document.getElementById("topbar-account");
+      const hello = document.getElementById("topbar-hello");
+      if (!signin || !account) return;
+      if (currentUser) {
+        signin.hidden = true;
+        account.hidden = false;
+        if (hello) hello.textContent = `Hi ${currentUser.name || currentUser.email.split("@")[0]}`;
+      } else {
+        signin.hidden = false;
+        account.hidden = true;
+      }
+    }
+
+    // Topbar controls (sign in opens the working modal; the rest reuse existing flows).
+    document.getElementById("topbar-signin")?.addEventListener("click", () => openAuthModal("signin"));
+    document.getElementById("topbar-mine")?.addEventListener("click", () => showView("mine"));
+    document.getElementById("topbar-logout")?.addEventListener("click", async () => {
+      await fetch("/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
+      currentUser = null;
+      updateAuthUi();
+      showView("new");
+    });
 
     async function fetchMe() {
       try {
@@ -737,6 +797,94 @@
       });
     }
 
+    // ---------- email verification (first-time customers) ----------
+    // POST /wish returns needsVerification:true when the email hasn't proven
+    // itself. The server has already sent a 6-digit code and is HOLDING the
+    // confirmation; we collect the code here and flush it via /verify/confirm.
+    const verifyEl = document.getElementById("verify-panel");
+    function hideVerify() { verifyEl.hidden = true; verifyEl.innerHTML = ""; }
+
+    function renderVerify(email) {
+      verifyEl.hidden = false;
+      verifyEl.innerHTML = `
+        <div class="verify-head">One last step — confirm your email</div>
+        <div class="verify-sub">We sent a 6-digit code to <span class="verify-email">${esc(email)}</span>. Enter it to lock in your wish and unlock your confirmation.</div>
+        <div class="verify-row">
+          <input id="verify-code" class="verify-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6-digit code" />
+          <button type="button" id="verify-go" class="verify-go">Confirm</button>
+        </div>
+        <div class="verify-foot">
+          <button type="button" class="link" id="verify-resend">Resend code</button>
+          <span id="verify-status" class="verify-status"></span>
+        </div>`;
+
+      const codeIn = document.getElementById("verify-code");
+      const goBtn = document.getElementById("verify-go");
+      const resend = document.getElementById("verify-resend");
+      const status = document.getElementById("verify-status");
+      try { codeIn.focus(); } catch {}
+
+      // Digits only, max 6.
+      codeIn.addEventListener("input", () => {
+        codeIn.value = codeIn.value.replace(/\D/g, "").slice(0, 6);
+      });
+
+      async function submitCode() {
+        const code = codeIn.value.trim();
+        if (code.length !== 6) {
+          status.className = "verify-status err";
+          status.textContent = "Enter the 6-digit code.";
+          return;
+        }
+        goBtn.disabled = true;
+        status.className = "verify-status";
+        status.textContent = "Checking…";
+        try {
+          const r = await fetch("/verify/confirm", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email, code }),
+          });
+          const d = await r.json();
+          if (d.ok && d.verified) {
+            verifyEl.innerHTML = `<div class="verify-done">✓ Email confirmed — your confirmation is on its way.</div>`;
+          } else {
+            status.className = "verify-status err";
+            status.textContent = d.error || "That code didn’t match. Try again.";
+            goBtn.disabled = false;
+          }
+        } catch {
+          status.className = "verify-status err";
+          status.textContent = "Couldn’t reach the genie — try again.";
+          goBtn.disabled = false;
+        }
+      }
+
+      goBtn.addEventListener("click", submitCode);
+      codeIn.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); submitCode(); }
+      });
+
+      resend.addEventListener("click", async () => {
+        status.className = "verify-status";
+        status.textContent = "Sending a new code…";
+        try {
+          const r = await fetch("/verify/request", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email }),
+          });
+          const d = await r.json();
+          status.textContent = d.ok
+            ? (d.alreadyVerified ? "This email is already verified." : "New code sent — check your inbox.")
+            : (d.error || "Couldn’t send a code.");
+        } catch {
+          status.className = "verify-status err";
+          status.textContent = "Couldn’t reach the genie.";
+        }
+      });
+    }
+
     // ---------- "genie working" status ----------
     const genieStatus = document.getElementById("genie-status");
     function setWorking(msg) {
@@ -889,6 +1037,7 @@
       marketEl.innerHTML = "";
       emailEl.hidden = true;
       emailEl.innerHTML = "";
+      hideVerify();
       currentWishId = null;
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
@@ -910,11 +1059,15 @@
         chosenSketch = sketchCanvas.toDataURL("image/png");
       }
 
+      // Capture the email before form.reset() wipes it — the verification
+      // panel (shown below if the address is unproven) needs it.
+      const submittedEmail = (document.getElementById("email").value || "").trim();
+
       const fd = new FormData();
       fd.append("title", document.getElementById("title").value);
       fd.append("description", document.getElementById("description").value);
       fd.append("maxPrice", document.getElementById("maxPrice").value);
-      fd.append("email", document.getElementById("email").value);
+      fd.append("email", submittedEmail);
       fd.append("phone", document.getElementById("phone").value);
       fd.append("textUpdates", document.getElementById("textUpdates").checked ? "true" : "false");
       if (chosenFile) fd.append("photo", chosenFile);
@@ -940,6 +1093,8 @@
               `Wish #${data.wish.id}${imgNote} · service fee $${data.wish.serviceFee}`;
             renderMarket(data.market, data.clarify);
             renderEmailPreview(data.email_preview, data.wish);
+            if (data.needsVerification) renderVerify(submittedEmail);
+            else hideVerify();
           }, 350);
           form.reset();
           resetImage();

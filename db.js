@@ -6,6 +6,7 @@
 
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const Database = require("better-sqlite3");
 
 const DATA_DIR = path.join(__dirname, "data");
@@ -82,6 +83,20 @@ if (!wishCols.includes("confirmation_sent")) {
   db.exec("ALTER TABLE wishes ADD COLUMN confirmation_sent INTEGER NOT NULL DEFAULT 0");
 }
 
+// Additive: the found→approve/cancel flow. `action_token` authorizes the
+// customer's tokened email links; offer_* hold what the genie found. All
+// nullable — no CHECK-constraint rebuild needed.
+for (const [col, type] of [
+  ["action_token", "TEXT"],
+  ["offer_price", "REAL"],
+  ["offer_source", "TEXT"],
+  ["offer_condition", "TEXT"],
+  ["offer_notes", "TEXT"],
+  ["offer_at", "TEXT"],
+]) {
+  if (!wishCols.includes(col)) db.exec(`ALTER TABLE wishes ADD COLUMN ${col} ${type}`);
+}
+
 // ---------- prepared statements ----------
 
 const stmts = {
@@ -102,6 +117,15 @@ const stmts = {
   setWishClarify:  db.prepare(`UPDATE wishes SET clarify_json  = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`),
   updateDescription: db.prepare(`UPDATE wishes SET description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`),
   setStatus:       db.prepare(`UPDATE wishes SET status        = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`),
+  setOffer: db.prepare(`
+    UPDATE wishes
+       SET offer_price = ?, offer_source = ?, offer_condition = ?, offer_notes = ?,
+           offer_at = CURRENT_TIMESTAMP,
+           action_token = COALESCE(action_token, ?),
+           status = 'found',
+           updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?
+  `),
   getWishById:     db.prepare(`SELECT * FROM wishes WHERE id = ?`),
   listUserWishes:  db.prepare(`SELECT * FROM wishes WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`),
 
@@ -147,6 +171,14 @@ function rowToWish(row) {
     phone: row.phone,
     textUpdatesOptIn: !!row.text_updates_opt_in,
     status: row.status,
+    actionToken: row.action_token || null,
+    offer: row.offer_price != null ? {
+      price: row.offer_price,
+      source: row.offer_source,
+      condition: row.offer_condition,
+      notes: row.offer_notes,
+      at: row.offer_at,
+    } : null,
     market: row.market_json ? safeParse(row.market_json) : null,
     clarify: row.clarify_json ? safeParse(row.clarify_json) : null,
     createdAt: row.created_at,
@@ -192,6 +224,20 @@ function setWishMarket(id, market)   { stmts.setWishMarket.run(market ? JSON.str
 function setWishClarify(id, clarify) { stmts.setWishClarify.run(clarify ? JSON.stringify(clarify) : null, id); }
 function updateWishDescription(id, d) { stmts.updateDescription.run(d, id); }
 function setWishStatus(id, status)   { stmts.setStatus.run(status, id); }
+// Store the genie's offer, generate a one-time action token if absent, and
+// move the wish to 'found'. Returns the updated wish (with actionToken).
+function setWishOffer(id, offer = {}) {
+  const token = crypto.randomBytes(16).toString("hex");
+  stmts.setOffer.run(
+    offer.price != null ? Number(offer.price) : null,
+    offer.source || null,
+    offer.condition || null,
+    offer.notes || null,
+    token,
+    id,
+  );
+  return rowToWish(stmts.getWishById.get(id));
+}
 function getWish(id)                 { return rowToWish(stmts.getWishById.get(id)); }
 function listUserWishes(userId, limit = 50) {
   return stmts.listUserWishes.all(userId, limit).map(rowToWish);
@@ -224,7 +270,7 @@ module.exports = {
   db,
   createUser, getUserByEmail, getUserById,
   createWish, setWishMarket, setWishClarify, updateWishDescription,
-  setWishStatus, getWish, listUserWishes,
+  setWishStatus, setWishOffer, getWish, listUserWishes,
   issueEmailCode, getActiveCode, bumpCodeAttempts, consumeCode,
   markEmailVerified, isEmailVerified,
   unconfirmedWishesForEmail, markConfirmationSent,
