@@ -8,3 +8,7 @@ data/
 # Customer-uploaded wish photos
 uploads/*
 !uploads/.gitkeep
+
+# Backup files (may contain secrets)
+*.bak
+*.bak.*

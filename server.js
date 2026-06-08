@@ -67,6 +67,13 @@ const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "https://trythegenie.com
 // Admin key guards internal routes (marking a wish "found"). No key → disabled.
 const ADMIN_KEY = process.env.ADMIN_KEY || "";
 
+// Stripe (test mode until live keys are pasted). If STRIPE_SECRET_KEY is unset,
+// `stripe` stays null and the approve flow falls back to record-now-charge-later
+// so the live site keeps working until keys are added.
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || "";
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || "";
+const stripe = STRIPE_SECRET_KEY ? require("stripe")(STRIPE_SECRET_KEY) : null;
+
 // --- small view/format helpers for the action pages + emails ---
 function fmtUSD(n) {
   if (n == null || !Number.isFinite(+n)) return "—";
@@ -199,7 +206,33 @@ app.use("/auth/login", (req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "10mb" })); // sketch dataURL can be large
+// Stripe webhook — registered BEFORE the JSON body parser because signature
+// verification needs the raw request bytes. This is the source of truth for
+// "paid": a wish only becomes 'purchased' when Stripe confirms the payment.
+app.post("/stripe/webhook", express.raw({ type: "application/json" }), async (req, res) => {
+  if (!stripe || !STRIPE_WEBHOOK_SECRET) return res.status(503).send("stripe not configured");
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], STRIPE_WEBHOOK_SECRET);
+  } catch (e) {
+    console.error("stripe webhook signature failed:", e.message);
+    return res.status(400).send(`Webhook Error: ${e.message}`);
+  }
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+    const wishId = parseInt(session.metadata?.wishId, 10);
+    const wish = dbApi.getWish(wishId);
+    if (wish && wish.status === "found") {
+      await finalizePurchase(wish, { stripeSessionId: session.id, amountPaid: session.amount_total });
+      console.log(`  wish #${wishId} PAID via Stripe (session ${session.id}) → purchased + receipt sent`);
+    } else {
+      console.log(`  stripe webhook: wish #${wishId} not in 'found' state (status=${wish?.status || "missing"}) — ignored`);
+    }
+  }
+  res.json({ received: true });
+});
+
+app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true }));
 // no-store on HTML so iterating the landing page never gets stuck behind a
 // cached client. Other static assets (CSS, images) revalidate normally.
@@ -274,19 +307,11 @@ const upload = multer({
   },
 });
 
-// Decode the small leading prefix of a sketch dataURL → ext + buffer.
-function decodeSketchDataUrl(dataUrl) {
-  const m = /^data:image\/(png|jpeg|webp);base64,(.+)$/i.exec(dataUrl || "");
-  if (!m) return null;
-  return { ext: m[1].toLowerCase().replace("jpeg", "jpg"), buffer: Buffer.from(m[2], "base64") };
-}
-
-// POST /wish — accept a wish: { title, description, maxPrice, photo (file) OR sketch (dataURL) }
+// POST /wish — accept a wish: { title, description, maxPrice, photo (file) }
 app.post("/wish", emailLimiter, upload.single("photo"), async (req, res) => {
   const title = (req.body.title || "").toString().trim();
   const description = (req.body.description || "").toString().trim();
   const maxPrice = parseFloat(req.body.maxPrice);
-  const sketchDataUrl = (req.body.sketch || "").toString();
   const email = (req.body.email || "").toString().trim();
   const phone = (req.body.phone || "").toString().trim();
   const textUpdatesOptIn =
@@ -329,14 +354,6 @@ app.post("/wish", emailLimiter, upload.single("photo"), async (req, res) => {
     fs.writeFileSync(path.join(UPLOADS_DIR, filename), req.file.buffer);
     imagePath = `/uploads/${filename}`;
     imageKind = "photo";
-  } else if (sketchDataUrl) {
-    const decoded = decodeSketchDataUrl(sketchDataUrl);
-    if (decoded) {
-      const filename = `wish-${wish.id}-sketch.${decoded.ext}`;
-      fs.writeFileSync(path.join(UPLOADS_DIR, filename), decoded.buffer);
-      imagePath = `/uploads/${filename}`;
-      imageKind = "sketch";
-    }
   }
   if (imagePath) {
     // Update the row with the actual paths now that we know them
@@ -608,9 +625,30 @@ app.get("/wish/:id/approve", (req, res) => {
   }));
 });
 
+// Finalize a purchase: mark purchased + send the receipt. Called by the Stripe
+// webhook on confirmed payment, and by the no-keys fallback below.
+async function finalizePurchase(wish, { stripeSessionId = null, amountPaid = null } = {}) {
+  dbApi.setWishStatus(wish.id, "purchased");
+  if (stripeSessionId) {
+    try { dbApi.setWishStripeSession(wish.id, stripeSessionId); }
+    catch (e) { console.error("store stripe session failed:", e.message); }
+  }
+  const order = {
+    ref: `GEN-${wish.id}-${String(wish.actionToken).slice(0, 4).toUpperCase()}`,
+    itemPrice: wish.offer?.price,
+    fee: wish.serviceFee,
+    amount: amountPaid != null ? amountPaid / 100 : (wish.offer?.price || 0) + (wish.serviceFee || 0),
+  };
+  try {
+    const msg = composeReceipt({ wish, order });
+    await mailer.send({ to: wish.email, subject: msg.subject, html: msg.html, text: msg.text });
+  } catch (e) { console.error("receipt send crashed:", e); }
+}
+
 app.post("/wish/:id/approve", async (req, res) => {
   const wish = dbApi.getWish(parseInt(req.params.id, 10));
-  if (!tokenOk(wish, req.query.token || req.body?.token)) {
+  const token = req.query.token || req.body?.token;
+  if (!tokenOk(wish, token)) {
     return res.status(403).send(actionPage({ heading: "Link not valid",
       body: `<p class="muted">This approval link is invalid.</p>` }));
   }
@@ -618,23 +656,58 @@ app.post("/wish/:id/approve", async (req, res) => {
     return res.send(actionPage({ heading: "Already handled",
       body: `<p class="muted">This wish is already <strong>${escHtml(wish.status)}</strong>.</p>` }));
   }
-  dbApi.setWishStatus(wish.id, "purchased");
-  // TODO(charge): record-now-charge-later. No money is taken here. When Stripe
-  // is wired, charge FIRST and only mark 'purchased' on a successful payment.
-  console.log(`  wish #${wish.id} APPROVED by customer → status=purchased, NO CHARGE TAKEN (manual/escrow for now)`);
-  const order = {
-    ref: `GEN-${wish.id}-${String(wish.actionToken).slice(0, 4).toUpperCase()}`,
-    itemPrice: wish.offer?.price,
-    fee: wish.serviceFee,
-    amount: (wish.offer?.price || 0) + (wish.serviceFee || 0),
-  };
-  try {
-    const msg = composeReceipt({ wish, order });
-    await mailer.send({ to: wish.email, subject: msg.subject, html: msg.html, text: msg.text });
-  } catch (e) { console.error("receipt send crashed:", e); }
+
+  const itemPrice = wish.offer?.price || 0;
+  const fee = wish.serviceFee || 0;
+  const totalCents = Math.round((itemPrice + fee) * 100);
+
+  // Stripe configured → take payment first; the webhook finalizes on success.
+  if (stripe) {
+    try {
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: "usd",
+            unit_amount: totalCents,
+            product_data: {
+              name: `Genie wish #${wish.id}: ${wish.title}`,
+              description: `Item ${fmtUSD(itemPrice)} + genie's fee ${fmtUSD(fee)}`,
+            },
+          },
+        }],
+        customer_email: wish.email,
+        metadata: { wishId: String(wish.id) },
+        success_url: `${PUBLIC_BASE_URL}/wish/${wish.id}/approved?token=${encodeURIComponent(token)}`,
+        cancel_url: `${PUBLIC_BASE_URL}/wish/${wish.id}/approve?token=${encodeURIComponent(token)}`,
+      });
+      return res.redirect(303, session.url);
+    } catch (e) {
+      console.error("stripe checkout create failed:", e.message);
+      return res.status(500).send(actionPage({ heading: "Payment couldn't start",
+        body: `<p class="muted">Something went wrong starting checkout. Reply to your email and we'll sort it out.</p>` }));
+    }
+  }
+
+  // No Stripe keys yet → record-now-charge-later fallback (keeps the site working).
+  console.log(`  wish #${wish.id} APPROVED (Stripe not configured) → record-now, NO CHARGE TAKEN`);
+  await finalizePurchase(wish);
   res.send(actionPage({
     heading: "Purchase confirmed 🎉",
     body: `<p>The genie is on it. Your receipt for <strong>${escHtml(wish.title)}</strong> is on its way to your inbox.</p>
+           <p class="muted">We'll email tracking the moment it ships.</p>`,
+  }));
+});
+
+// Stripe success redirect lands here. The webhook is the source of truth; this
+// page just reassures the customer (payment may finalize a beat later).
+app.get("/wish/:id/approved", (req, res) => {
+  const wish = dbApi.getWish(parseInt(req.params.id, 10));
+  if (!wish) return res.status(404).send(actionPage({ heading: "Not found", body: `<p class="muted">That wish doesn't exist.</p>` }));
+  res.send(actionPage({
+    heading: "Payment received 🎉",
+    body: `<p>Thank you — your payment for <strong>${escHtml(wish.title)}</strong> is confirmed. The genie is on it; your receipt is on its way.</p>
            <p class="muted">We'll email tracking the moment it ships.</p>`,
   }));
 });

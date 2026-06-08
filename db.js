@@ -35,7 +35,7 @@ db.exec(`
     max_price            REAL    NOT NULL,
     service_fee          REAL    NOT NULL,
     image_path           TEXT,
-    image_kind           TEXT,    -- 'photo' | 'sketch' | NULL
+    image_kind           TEXT,    -- 'photo' | NULL
     email                TEXT    NOT NULL,
     phone                TEXT,
     text_updates_opt_in  INTEGER NOT NULL DEFAULT 0,
@@ -93,6 +93,7 @@ for (const [col, type] of [
   ["offer_condition", "TEXT"],
   ["offer_notes", "TEXT"],
   ["offer_at", "TEXT"],
+  ["stripe_session_id", "TEXT"],
 ]) {
   if (!wishCols.includes(col)) db.exec(`ALTER TABLE wishes ADD COLUMN ${col} ${type}`);
 }
@@ -224,6 +225,9 @@ function setWishMarket(id, market)   { stmts.setWishMarket.run(market ? JSON.str
 function setWishClarify(id, clarify) { stmts.setWishClarify.run(clarify ? JSON.stringify(clarify) : null, id); }
 function updateWishDescription(id, d) { stmts.updateDescription.run(d, id); }
 function setWishStatus(id, status)   { stmts.setStatus.run(status, id); }
+function setWishStripeSession(id, sid) {
+  db.prepare("UPDATE wishes SET stripe_session_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(sid, id);
+}
 // Store the genie's offer, generate a one-time action token if absent, and
 // move the wish to 'found'. Returns the updated wish (with actionToken).
 function setWishOffer(id, offer = {}) {
@@ -270,7 +274,7 @@ module.exports = {
   db,
   createUser, getUserByEmail, getUserById,
   createWish, setWishMarket, setWishClarify, updateWishDescription,
-  setWishStatus, setWishOffer, getWish, listUserWishes,
+  setWishStatus, setWishOffer, setWishStripeSession, getWish, listUserWishes,
   issueEmailCode, getActiveCode, bumpCodeAttempts, consumeCode,
   markEmailVerified, isEmailVerified,
   unconfirmedWishesForEmail, markConfirmationSent,

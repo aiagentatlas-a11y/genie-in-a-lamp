@@ -95,7 +95,7 @@
     </div>
 
     <form id="wish-form">
-      <!-- Image: drop a photo OR sketch it -->
+      <!-- Image: drop a photo -->
       <div id="image-stage">
         <div id="drop-zone" class="drop-zone" tabindex="0">
           <div class="drop-prompt">
@@ -105,21 +105,6 @@
           </div>
           <input id="photo" name="photo" type="file" accept="image/*" hidden />
         </div>
-        <div class="image-actions">
-          <button type="button" class="link" id="sketch-btn">or sketch it yourself</button>
-        </div>
-
-        <div id="sketch-pane" class="sketch-pane" hidden>
-          <canvas id="sketch-canvas" width="400" height="280" aria-label="Sketch your wish"></canvas>
-          <div class="sketch-tools">
-            <label class="tool-label">Brush
-              <input id="brush-size" type="range" min="1" max="14" value="3" />
-            </label>
-            <button type="button" class="link" id="sketch-clear">clear</button>
-            <button type="button" class="link" id="sketch-cancel">cancel</button>
-          </div>
-        </div>
-
         <div id="image-preview" class="image-preview" hidden>
           <img id="image-preview-img" alt="Your wish, visualized" />
           <button type="button" class="link" id="image-clear">remove image</button>
@@ -501,28 +486,19 @@
     const dropZone = document.getElementById("drop-zone");
     const browseBtn = document.getElementById("browse-btn");
     const photoInput = document.getElementById("photo");
-    const sketchBtn = document.getElementById("sketch-btn");
-    const sketchPane = document.getElementById("sketch-pane");
-    const sketchCanvas = document.getElementById("sketch-canvas");
-    const sketchClear = document.getElementById("sketch-clear");
-    const sketchCancel = document.getElementById("sketch-cancel");
-    const brushSize = document.getElementById("brush-size");
     const preview = document.getElementById("image-preview");
     const previewImg = document.getElementById("image-preview-img");
     const imageClear = document.getElementById("image-clear");
 
-    // ---------- state: either a photo File or a sketch dataURL ----------
+    // ---------- state: the chosen photo File ----------
     let chosenFile = null;       // File from drop / browse
-    let chosenSketch = null;     // dataURL from sketch canvas
 
     function resetImage() {
       chosenFile = null;
-      chosenSketch = null;
       photoInput.value = "";
       preview.hidden = true;
       previewImg.src = "";
       dropZone.hidden = false;
-      sketchPane.hidden = true;
     }
 
     function showPreviewFromFile(file) {
@@ -531,16 +507,8 @@
         previewImg.src = reader.result;
         preview.hidden = false;
         dropZone.hidden = true;
-        sketchPane.hidden = true;
       };
       reader.readAsDataURL(file);
-    }
-
-    function showPreviewFromDataUrl(dataUrl) {
-      previewImg.src = dataUrl;
-      preview.hidden = false;
-      dropZone.hidden = true;
-      sketchPane.hidden = true;
     }
 
     // ---------- drag-drop + browse ----------
@@ -566,7 +534,6 @@
         return;
       }
       chosenFile = file;
-      chosenSketch = null;
       showPreviewFromFile(file);
     });
     dropZone.addEventListener("click", (e) => {
@@ -582,71 +549,9 @@
       const f = photoInput.files?.[0];
       if (!isImageFile(f)) return;
       chosenFile = f;
-      chosenSketch = null;
       showPreviewFromFile(f);
     });
     imageClear.addEventListener("click", () => { resetImage(); });
-
-    // ---------- sketch canvas ----------
-    let drawing = false;
-    let lastX = 0, lastY = 0;
-    const ctx = sketchCanvas.getContext("2d");
-
-    function startSketch() {
-      dropZone.hidden = true;
-      preview.hidden = true;
-      sketchPane.hidden = false;
-      // White background so the saved PNG isn't transparent (downstream vision models prefer it).
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, sketchCanvas.width, sketchCanvas.height);
-      ctx.strokeStyle = "#1a1a1a";
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-    }
-    function pos(e) {
-      const r = sketchCanvas.getBoundingClientRect();
-      const t = e.touches ? e.touches[0] : e;
-      return [
-        (t.clientX - r.left) * (sketchCanvas.width / r.width),
-        (t.clientY - r.top) * (sketchCanvas.height / r.height),
-      ];
-    }
-    function down(e) { e.preventDefault(); drawing = true; [lastX, lastY] = pos(e); }
-    function move(e) {
-      if (!drawing) return;
-      e.preventDefault();
-      const [x, y] = pos(e);
-      ctx.lineWidth = +brushSize.value;
-      ctx.beginPath();
-      ctx.moveTo(lastX, lastY);
-      ctx.lineTo(x, y);
-      ctx.stroke();
-      [lastX, lastY] = [x, y];
-    }
-    function up() {
-      if (!drawing) return;
-      drawing = false;
-      // Save current state to chosenSketch each time the user lifts the pen
-      chosenSketch = sketchCanvas.toDataURL("image/png");
-      chosenFile = null;
-    }
-    sketchCanvas.addEventListener("pointerdown", down);
-    sketchCanvas.addEventListener("pointermove", move);
-    sketchCanvas.addEventListener("pointerup", up);
-    sketchCanvas.addEventListener("pointerleave", up);
-    sketchCanvas.addEventListener("touchstart", down, { passive: false });
-    sketchCanvas.addEventListener("touchmove", move, { passive: false });
-    sketchCanvas.addEventListener("touchend", up);
-
-    sketchBtn.addEventListener("click", startSketch);
-    sketchClear.addEventListener("click", () => {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, sketchCanvas.width, sketchCanvas.height);
-      chosenSketch = null;
-    });
-    sketchCancel.addEventListener("click", () => {
-      resetImage();
-    });
 
     // ---------- market verdict + comps ----------
     const marketEl = document.getElementById("market");
@@ -1054,11 +959,6 @@
       marketEl.innerHTML = "";
       setWorking("The genie is scrubbing the market…");
 
-      // If the sketch pane is open and there's pen-on-paper, capture current state
-      if (!sketchPane.hidden && !chosenSketch && drawing === false) {
-        chosenSketch = sketchCanvas.toDataURL("image/png");
-      }
-
       // Capture the email before form.reset() wipes it — the verification
       // panel (shown below if the address is unproven) needs it.
       const submittedEmail = (document.getElementById("email").value || "").trim();
@@ -1071,7 +971,6 @@
       fd.append("phone", document.getElementById("phone").value);
       fd.append("textUpdates", document.getElementById("textUpdates").checked ? "true" : "false");
       if (chosenFile) fd.append("photo", chosenFile);
-      else if (chosenSketch) fd.append("sketch", chosenSketch);
 
       try {
         const res = await fetch("/wish", { method: "POST", body: fd });
