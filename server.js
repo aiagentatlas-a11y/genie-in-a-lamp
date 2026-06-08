@@ -13,6 +13,8 @@ const cookieParser = require("cookie-parser");
 const multer = require("multer");
 const { scrub } = require("./market");
 const { getClarifyingQuestions, mergeAnswers } = require("./clarifier");
+const { draftOffer, notifyOperator, sendTelegram } = require("./autopilot");
+const usps = require("./usps");
 const {
   compose: composeEmail,
   composeVerification,
@@ -67,6 +69,12 @@ const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "https://trythegenie.com
 // Admin key guards internal routes (marking a wish "found"). No key → disabled.
 const ADMIN_KEY = process.env.ADMIN_KEY || "";
 
+// Auto-pilot: when on, a finished scrub auto-drafts an offer and pings the
+// operator on Telegram with one-tap send/reject links. Kill switch = AUTO_OFFER.
+const AUTO_OFFER = (process.env.AUTO_OFFER || "off").toLowerCase() === "on";
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
+
 // Stripe (test mode until live keys are pasted). If STRIPE_SECRET_KEY is unset,
 // `stripe` stays null and the approve flow falls back to record-now-charge-later
 // so the live site keeps working until keys are added.
@@ -93,6 +101,34 @@ function tokenOk(wish, token) {
   const a = Buffer.from(String(wish.actionToken));
   const b = Buffer.from(String(token));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+// Same, for the operator's draft-stamp links (a separate per-wish token).
+function operatorTokenOk(wish, token) {
+  if (!wish || !wish.operatorToken || !token) return false;
+  const a = Buffer.from(String(wish.operatorToken));
+  const b = Buffer.from(String(token));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+// Auto-pilot: draft an offer from the scrub and ping the operator to stamp it.
+// No-ops (with a log line) when disabled or when confidence is too low to price.
+async function maybeAutoDraft(wish, market) {
+  if (!AUTO_OFFER) return;
+  const draft = draftOffer(wish, market);
+  if (!draft || draft.skip) {
+    console.log(`  auto-offer: skipped wish #${wish.id} — ${draft?.skip || "no draft"}`);
+    return;
+  }
+  const drafted = dbApi.setWishDraft(wish.id, draft);   // status → 'hunting', mints operator token
+  const base = `${PUBLIC_BASE_URL}/wish/${wish.id}`;
+  const r = await notifyOperator({
+    wish: drafted,
+    draft,
+    sendUrl: `${base}/send-offer?token=${drafted.operatorToken}`,
+    rejectUrl: `${base}/reject-draft?token=${drafted.operatorToken}`,
+    botToken: TELEGRAM_BOT_TOKEN,
+    chatId: TELEGRAM_CHAT_ID,
+  });
+  console.log(`  auto-offer: wish #${wish.id} drafted @ $${draft.price}, operator ping ${r.ok ? "sent" : "FAILED (" + r.error + ")"}`);
 }
 // Branded standalone HTML page for the email-link landing screens.
 function actionPage({ heading, body = "", cta = "" }) {
@@ -225,6 +261,41 @@ app.post("/stripe/webhook", express.raw({ type: "application/json" }), async (re
     if (wish && wish.status === "found") {
       await finalizePurchase(wish, { stripeSessionId: session.id, amountPaid: session.amount_total });
       console.log(`  wish #${wishId} PAID via Stripe (session ${session.id}) → purchased + receipt sent`);
+      // Surface the order + shipping address so it can actually be fulfilled.
+      try {
+        const ship = session.collected_information?.shipping_details || session.shipping_details || null;
+        const cust = session.customer_details || {};
+        const name = ship?.name || cust.name || "(no name)";
+        const a = ship?.address || cust.address || {};
+        const addr = [a.line1, a.line2, [a.city, a.state, a.postal_code].filter(Boolean).join(", "), a.country]
+          .filter(Boolean).join("\n");
+
+        // USPS deliverability check — flag bad addresses before you ship.
+        const ver = await usps.verifyAddress({
+          line1: a.line1, line2: a.line2, city: a.city, state: a.state, zip: a.postal_code,
+        });
+        let verLine;
+        if (!ver.configured) verLine = "🔎 USPS check: not configured (set USPS keys)";
+        else if (!ver.ok) verLine = `🔎 USPS check: error (${ver.error})`;
+        else if (ver.deliverable) verLine = "✓ USPS: address confirmed deliverable";
+        else verLine = `⚠️ USPS: NOT confirmed (DPV=${ver.dpv}) — verify before shipping`;
+
+        const msg = [
+          `📦 ORDER TO FULFILL — Wish #${wish.id}`,
+          wish.title,
+          `Paid $${((session.amount_total || 0) / 100).toFixed(2)} · ${wish.email} · ${cust.phone || "no phone"}`,
+          ``,
+          `Ship to:`,
+          name,
+          addr || "(no address on session)",
+          ``,
+          verLine,
+        ].join("\n");
+        const r = await sendTelegram(msg, { botToken: TELEGRAM_BOT_TOKEN, chatId: TELEGRAM_CHAT_ID });
+        console.log(`  fulfillment ping ${r.ok ? "sent" : "FAILED (" + r.error + ")"}`);
+      } catch (e) {
+        console.error("fulfillment ping crashed:", e);
+      }
     } else {
       console.log(`  stripe webhook: wish #${wishId} not in 'found' state (status=${wish?.status || "missing"}) — ignored`);
     }
@@ -436,6 +507,10 @@ app.post("/wish", emailLimiter, upload.single("photo"), async (req, res) => {
     console.error("verification/confirmation send crashed:", e);
   }
 
+  // Auto-pilot: draft an offer and ping the operator for a one-tap stamp.
+  // Independent of customer verification — it's the operator's queue.
+  try { await maybeAutoDraft(wish, market); } catch (e) { console.error("auto-draft crashed:", e); }
+
   res.json({ ok: true, wish, market, clarify, email_preview, needsVerification });
 });
 
@@ -592,6 +667,62 @@ app.post("/wish/:id/found", async (req, res) => {
   }
 });
 
+// Operator (auto-pilot rubber-stamp): one-click "send it" from the Telegram
+// ping. Promotes a 'hunting' draft to a real customer offer and emails them.
+app.get("/wish/:id/send-offer", async (req, res) => {
+  const wish = dbApi.getWish(parseInt(req.params.id, 10));
+  if (!operatorTokenOk(wish, req.query.token)) {
+    return res.status(403).send(actionPage({ heading: "Link not valid",
+      body: `<p class="muted">This operator link is invalid or has expired.</p>` }));
+  }
+  if (wish.status === "found" || wish.status === "purchased") {
+    return res.send(actionPage({ heading: "Already sent",
+      body: `<p>The offer for <strong>${escHtml(wish.title)}</strong> has already gone to the customer.</p>` }));
+  }
+  if (wish.status !== "hunting" || !wish.offer) {
+    return res.send(actionPage({ heading: "No draft to send",
+      body: `<p class="muted">There's no pending draft for this wish (status: ${escHtml(wish.status)}).</p>` }));
+  }
+  // Mint the customer offer (status → found, generates the action token) + email.
+  const sent = dbApi.setWishOffer(wish.id, {
+    price: wish.offer.price, source: wish.offer.source,
+    condition: wish.offer.condition, notes: wish.offer.notes,
+  });
+  try {
+    const msg = composeFound({
+      wish: sent,
+      offer: { ...sent.offer, expiresInHours: 48 },
+      approveUrl: actionUrl(sent, "approve"),
+      cancelUrl: actionUrl(sent, "cancel"),
+    });
+    const r = await mailer.send({ to: sent.email, subject: msg.subject, html: msg.html, text: msg.text });
+    console.log(`  wish #${sent.id} OFFER SENT (operator stamp) → ${fmtUSD(sent.offer.price)}, email ${r.ok ? "sent" : "FAILED"} (${r.mode})`);
+  } catch (e) {
+    console.error("send-offer email crashed:", e);
+    return res.status(500).send(actionPage({ heading: "Send failed",
+      body: `<p class="muted">The offer couldn't be emailed. Try again or send it manually.</p>` }));
+  }
+  return res.send(actionPage({ heading: "Offer sent ✓",
+    body: `<p>The customer has been emailed the offer for <strong>${escHtml(wish.title)}</strong> at ${fmtUSD(wish.offer.price)}.</p>` }));
+});
+
+// Operator: one-click "reject" — discard the draft, back to pending.
+app.get("/wish/:id/reject-draft", (req, res) => {
+  const wish = dbApi.getWish(parseInt(req.params.id, 10));
+  if (!operatorTokenOk(wish, req.query.token)) {
+    return res.status(403).send(actionPage({ heading: "Link not valid",
+      body: `<p class="muted">This operator link is invalid or has expired.</p>` }));
+  }
+  if (wish.status !== "hunting") {
+    return res.send(actionPage({ heading: "Nothing to reject",
+      body: `<p class="muted">This wish has no pending draft (status: ${escHtml(wish.status)}).</p>` }));
+  }
+  dbApi.clearWishDraft(wish.id);
+  console.log(`  wish #${wish.id} draft REJECTED (operator) → back to pending`);
+  return res.send(actionPage({ heading: "Draft rejected",
+    body: `<p class="muted">The draft for <strong>${escHtml(wish.title)}</strong> was discarded. It's back to pending for manual handling.</p>` }));
+});
+
 // Customer: approve & purchase.
 app.get("/wish/:id/approve", (req, res) => {
   const wish = dbApi.getWish(parseInt(req.params.id, 10));
@@ -678,6 +809,9 @@ app.post("/wish/:id/approve", async (req, res) => {
           },
         }],
         customer_email: wish.email,
+        // Capture where to ship — without this an order can't be fulfilled.
+        shipping_address_collection: { allowed_countries: ["US"] },
+        phone_number_collection: { enabled: true },
         metadata: { wishId: String(wish.id) },
         success_url: `${PUBLIC_BASE_URL}/wish/${wish.id}/approved?token=${encodeURIComponent(token)}`,
         cancel_url: `${PUBLIC_BASE_URL}/wish/${wish.id}/approve?token=${encodeURIComponent(token)}`,

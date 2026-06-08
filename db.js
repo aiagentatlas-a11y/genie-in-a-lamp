@@ -94,6 +94,7 @@ for (const [col, type] of [
   ["offer_notes", "TEXT"],
   ["offer_at", "TEXT"],
   ["stripe_session_id", "TEXT"],
+  ["operator_token", "TEXT"],   // authorizes the operator's one-click stamp links
 ]) {
   if (!wishCols.includes(col)) db.exec(`ALTER TABLE wishes ADD COLUMN ${col} ${type}`);
 }
@@ -124,6 +125,26 @@ const stmts = {
            offer_at = CURRENT_TIMESTAMP,
            action_token = COALESCE(action_token, ?),
            status = 'found',
+           updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?
+  `),
+  // Auto-pilot: stash a drafted offer awaiting the operator's stamp. Uses the
+  // 'hunting' status to mean "draft ready" and holds an operator_token. No
+  // action_token yet — that's minted only when the operator sends the offer.
+  setDraft: db.prepare(`
+    UPDATE wishes
+       SET offer_price = ?, offer_source = ?, offer_condition = ?, offer_notes = ?,
+           offer_at = CURRENT_TIMESTAMP,
+           operator_token = ?,
+           status = 'hunting',
+           updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?
+  `),
+  clearDraft: db.prepare(`
+    UPDATE wishes
+       SET offer_price = NULL, offer_source = NULL, offer_condition = NULL,
+           offer_notes = NULL, offer_at = NULL, operator_token = NULL,
+           status = 'pending',
            updated_at = CURRENT_TIMESTAMP
      WHERE id = ?
   `),
@@ -173,6 +194,7 @@ function rowToWish(row) {
     textUpdatesOptIn: !!row.text_updates_opt_in,
     status: row.status,
     actionToken: row.action_token || null,
+    operatorToken: row.operator_token || null,
     offer: row.offer_price != null ? {
       price: row.offer_price,
       source: row.offer_source,
@@ -242,6 +264,25 @@ function setWishOffer(id, offer = {}) {
   );
   return rowToWish(stmts.getWishById.get(id));
 }
+// Auto-pilot draft: store a proposed offer in 'hunting' state with a fresh
+// operator token (for the one-click stamp links). Returns the updated wish.
+function setWishDraft(id, draft = {}) {
+  const token = crypto.randomBytes(16).toString("hex");
+  stmts.setDraft.run(
+    draft.price != null ? Number(draft.price) : null,
+    draft.source || null,
+    draft.condition || null,
+    draft.notes || null,
+    token,
+    id,
+  );
+  return rowToWish(stmts.getWishById.get(id));
+}
+// Operator rejected the draft: wipe the proposed offer, back to 'pending'.
+function clearWishDraft(id) {
+  stmts.clearDraft.run(id);
+  return rowToWish(stmts.getWishById.get(id));
+}
 function getWish(id)                 { return rowToWish(stmts.getWishById.get(id)); }
 function listUserWishes(userId, limit = 50) {
   return stmts.listUserWishes.all(userId, limit).map(rowToWish);
@@ -274,7 +315,7 @@ module.exports = {
   db,
   createUser, getUserByEmail, getUserById,
   createWish, setWishMarket, setWishClarify, updateWishDescription,
-  setWishStatus, setWishOffer, setWishStripeSession, getWish, listUserWishes,
+  setWishStatus, setWishOffer, setWishDraft, clearWishDraft, setWishStripeSession, getWish, listUserWishes,
   issueEmailCode, getActiveCode, bumpCodeAttempts, consumeCode,
   markEmailVerified, isEmailVerified,
   unconfirmedWishesForEmail, markConfirmationSent,
